@@ -4,6 +4,10 @@ import { PIECE_SVGS } from './pieces.js';
 const FILES = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'];
 const RANKS = ['8', '7', '6', '5', '4', '3', '2', '1'];
 
+const BOARD_SIZE_STORAGE_KEY = 'chessreps_board_size';
+const MIN_BOARD_SIZE = 280;
+const MAX_BOARD_SIZE = 860;
+
 const state = {
   activeView: 'all',
   cramMode: false,
@@ -28,48 +32,197 @@ const state = {
   madeMistake: false,
   movesRememberedBeforeMistake: 0,
   lineCompleted: false,
+
+  // Piece drag-and-drop state
+  drag: null,
+
+  // Chess.com-style annotations (arrows & highlighted squares)
+  arrows: [], // [{ from, to, color }]
+  highlights: new Map(), // sq -> color
+  arrowDrag: null, // { startSq, currentSq, color }
+
+  // Board resize drag state
+  resizeDrag: null,
 };
 
-// Synthesized Web Audio cues (no external audio files required)
-const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-function playTone(type) {
+/* ============================================================================
+   1. REALISTIC WOODEN CHESS SOUND SYNTHESIZER (WEB AUDIO API)
+   ============================================================================ */
+const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+const audioCtx = new AudioContextClass();
+
+// Pre-generate a short white-noise buffer for percussive wood-on-wood transients
+const noiseBuffer = (() => {
+  const length = Math.floor(audioCtx.sampleRate * 0.15);
+  const buffer = audioCtx.createBuffer(1, length, audioCtx.sampleRate);
+  const data = buffer.getChannelData(0);
+  for (let i = 0; i < length; i++) {
+    data[i] = Math.random() * 2 - 1;
+  }
+  return buffer;
+})();
+
+function triggerWoodImpact(startTime, { freqStart = 175, freqEnd = 68, clickFreq = 1050, gain = 0.42 } = {}) {
+  // 1. Resonant wooden body thump
+  const bodyOsc = audioCtx.createOscillator();
+  const bodyFilter = audioCtx.createBiquadFilter();
+  const bodyGain = audioCtx.createGain();
+
+  bodyOsc.type = 'triangle';
+  bodyOsc.frequency.setValueAtTime(freqStart, startTime);
+  bodyOsc.frequency.exponentialRampToValueAtTime(freqEnd, startTime + 0.068);
+
+  bodyFilter.type = 'lowpass';
+  bodyFilter.frequency.setValueAtTime(520, startTime);
+
+  bodyGain.gain.setValueAtTime(0.001, startTime);
+  bodyGain.gain.linearRampToValueAtTime(gain, startTime + 0.004);
+  bodyGain.gain.exponentialRampToValueAtTime(0.0008, startTime + 0.085);
+
+  bodyOsc.connect(bodyFilter);
+  bodyFilter.connect(bodyGain);
+  bodyGain.connect(audioCtx.destination);
+
+  bodyOsc.start(startTime);
+  bodyOsc.stop(startTime + 0.09);
+
+  // 2. Crisp tactile wood-on-wood click transient
+  const noise = audioCtx.createBufferSource();
+  noise.buffer = noiseBuffer;
+
+  const clickFilter = audioCtx.createBiquadFilter();
+  clickFilter.type = 'bandpass';
+  clickFilter.frequency.setValueAtTime(clickFreq, startTime);
+  clickFilter.Q.setValueAtTime(2.6, startTime);
+
+  const clickGain = audioCtx.createGain();
+  clickGain.gain.setValueAtTime(gain * 0.85, startTime);
+  clickGain.gain.exponentialRampToValueAtTime(0.0008, startTime + 0.024);
+
+  noise.connect(clickFilter);
+  clickFilter.connect(clickGain);
+  clickGain.connect(audioCtx.destination);
+
+  noise.start(startTime);
+  noise.stop(startTime + 0.028);
+}
+
+function playChessSound(type) {
   if (!state.soundEnabled) return;
   if (audioCtx.state === 'suspended') audioCtx.resume();
 
   const now = audioCtx.currentTime;
-  const osc = audioCtx.createOscillator();
-  const gain = audioCtx.createGain();
-  osc.connect(gain);
-  gain.connect(audioCtx.destination);
 
   if (type === 'move') {
-    osc.type = 'triangle';
-    osc.frequency.setValueAtTime(190, now);
-    osc.frequency.exponentialRampToValueAtTime(95, now + 0.08);
-    gain.gain.setValueAtTime(0.22, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.09);
-    osc.start(now);
-    osc.stop(now + 0.09);
+    triggerWoodImpact(now, { freqStart: 185, freqEnd: 72, clickFreq: 1020, gain: 0.42 });
+  } else if (type === 'capture') {
+    // Double wooden clack: piece collision + heavy board placement
+    triggerWoodImpact(now, { freqStart: 240, freqEnd: 110, clickFreq: 1550, gain: 0.36 });
+    triggerWoodImpact(now + 0.024, { freqStart: 155, freqEnd: 56, clickFreq: 880, gain: 0.52 });
+  } else if (type === 'castle') {
+    // King thock followed closely by Rook thock
+    triggerWoodImpact(now, { freqStart: 185, freqEnd: 72, clickFreq: 1020, gain: 0.42 });
+    triggerWoodImpact(now + 0.095, { freqStart: 170, freqEnd: 66, clickFreq: 960, gain: 0.38 });
+  } else if (type === 'check') {
+    triggerWoodImpact(now, { freqStart: 195, freqEnd: 74, clickFreq: 1150, gain: 0.44 });
+    // Crisp check alert ping
+    const ping = audioCtx.createOscillator();
+    const pingGain = audioCtx.createGain();
+    ping.type = 'sine';
+    ping.frequency.setValueAtTime(987.77, now + 0.015);
+    ping.frequency.setValueAtTime(1318.51, now + 0.075);
+    pingGain.gain.setValueAtTime(0.14, now + 0.015);
+    pingGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.24);
+    ping.connect(pingGain);
+    pingGain.connect(audioCtx.destination);
+    ping.start(now + 0.015);
+    ping.stop(now + 0.25);
+  } else if (type === 'promote') {
+    triggerWoodImpact(now, { freqStart: 190, freqEnd: 75, clickFreq: 1100, gain: 0.4 });
+    const chime = audioCtx.createOscillator();
+    const chimeGain = audioCtx.createGain();
+    chime.type = 'triangle';
+    chime.frequency.setValueAtTime(587.33, now + 0.03);
+    chime.frequency.setValueAtTime(880, now + 0.11);
+    chimeGain.gain.setValueAtTime(0.18, now + 0.03);
+    chimeGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.32);
+    chime.connect(chimeGain);
+    chimeGain.connect(audioCtx.destination);
+    chime.start(now + 0.03);
+    chime.stop(now + 0.33);
   } else if (type === 'error') {
-    osc.type = 'sawtooth';
-    osc.frequency.setValueAtTime(140, now);
-    osc.frequency.linearRampToValueAtTime(95, now + 0.22);
-    gain.gain.setValueAtTime(0.2, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.24);
-    osc.start(now);
-    osc.stop(now + 0.24);
+    // Hollow double wood knock
+    triggerWoodImpact(now, { freqStart: 130, freqEnd: 58, clickFreq: 480, gain: 0.38 });
+    triggerWoodImpact(now + 0.09, { freqStart: 112, freqEnd: 48, clickFreq: 410, gain: 0.35 });
   } else if (type === 'success') {
-    osc.type = 'sine';
-    osc.frequency.setValueAtTime(523.25, now);
-    osc.frequency.setValueAtTime(659.25, now + 0.09);
-    osc.frequency.setValueAtTime(783.99, now + 0.18);
-    gain.gain.setValueAtTime(0.18, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.42);
-    osc.start(now);
-    osc.stop(now + 0.42);
+    const notes = [523.25, 659.25, 783.99, 1046.5];
+    notes.forEach((freq, idx) => {
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      const t = now + idx * 0.075;
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, t);
+      gain.gain.setValueAtTime(0.14, t);
+      gain.gain.exponentialRampToValueAtTime(0.0008, t + 0.36);
+      osc.connect(gain);
+      gain.connect(audioCtx.destination);
+      osc.start(t);
+      osc.stop(t + 0.37);
+    });
   }
 }
 
+function determineMoveSound(moveObj) {
+  if (state.chess.inCheck()) return 'check';
+  if (moveObj.promotion) return 'promote';
+  if (moveObj.flags && (moveObj.flags.includes('k') || moveObj.flags.includes('q'))) return 'castle';
+  if (moveObj.captured) return 'capture';
+  return 'move';
+}
+
+/* ============================================================================
+   2. BOARD RESIZING (CHESS.COM STYLE CORNER DRAG)
+   ============================================================================ */
+function clampBoardSize(sizePx) {
+  const viewportMax = Math.max(MIN_BOARD_SIZE, window.innerWidth - 84);
+  return Math.round(Math.max(MIN_BOARD_SIZE, Math.min(MAX_BOARD_SIZE, viewportMax, sizePx)));
+}
+
+function applyBoardSize(sizePx, persist = false) {
+  const clamped = clampBoardSize(sizePx);
+  document.documentElement.style.setProperty('--board-size', `${clamped}px`);
+  if (persist) {
+    try {
+      localStorage.setItem(BOARD_SIZE_STORAGE_KEY, String(clamped));
+    } catch {
+      // Ignore storage errors in private browsing
+    }
+  }
+}
+
+function initBoardSize() {
+  try {
+    const saved = Number(localStorage.getItem(BOARD_SIZE_STORAGE_KEY));
+    if (saved && !Number.isNaN(saved)) {
+      applyBoardSize(saved, false);
+      return;
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  applyBoardSize(Math.min(520, window.innerWidth * 0.76), false);
+}
+
+window.addEventListener('resize', () => {
+  const current = document.getElementById('boardContainer')?.getBoundingClientRect().width;
+  if (current && current > 0) {
+    applyBoardSize(current, false);
+  }
+});
+
+/* ============================================================================
+   3. API & DATA SYNC
+   ============================================================================ */
 async function api(url, options = {}) {
   const res = await fetch(url, {
     headers: { 'Content-Type': 'application/json' },
@@ -80,7 +233,6 @@ async function api(url, options = {}) {
   return data;
 }
 
-// Refresh global stats, courses, and lines
 async function refreshData(reloadQueue = false) {
   const [stats, courses, lines] = await Promise.all([
     api('/api/stats'),
@@ -123,7 +275,6 @@ function buildQueueAndStart() {
     pool = pool.filter((l) => l.isDue);
   }
 
-  // Update context toolbar labels
   const contextLabel = document.getElementById('trainerContextLabel');
   const resetScopeBtn = document.getElementById('resetScopeBtn');
   if (state.scopedLineId && pool[0]) {
@@ -177,8 +328,10 @@ function loadLineIntoBoard(line) {
   state.madeMistake = false;
   state.movesRememberedBeforeMistake = 0;
   state.lineCompleted = false;
+  state.drag = null;
+  clearAnnotations();
+  hideDragGhost();
 
-  // Update side panel metadata
   const colorTag = document.getElementById('lineColorTag');
   colorTag.textContent = line.courseColor;
   colorTag.className = `color-tag ${line.courseColor}`;
@@ -194,20 +347,18 @@ function loadLineIntoBoard(line) {
   document.getElementById('nextLineBtn').classList.add('hidden');
   setStatus('Your turn — play the repertoire move', 'neutral');
 
-  // Flip eval bar if playing Black
   document.getElementById('evalBar').classList.toggle('flipped', line.courseColor === 'black');
 
   renderBoard();
   renderMovePills();
   updateEvalBar(state.chess.fen());
 
-  // If playing Black, auto-play White's opening move
   maybeAutoPlayOpponent();
 }
 
 function isPlayerTurn() {
   if (!state.currentLine) return false;
-  const turn = state.chess.turn(); // 'w' or 'b'
+  const turn = state.chess.turn();
   return (
     (state.currentLine.courseColor === 'white' && turn === 'w') ||
     (state.currentLine.courseColor === 'black' && turn === 'b')
@@ -230,7 +381,7 @@ function maybeAutoPlayOpponent() {
       if (move) {
         state.lastMove = { from: move.from, to: move.to };
         state.moveIndex += 1;
-        playTone('move');
+        playChessSound(determineMoveSound(move));
         renderBoard();
         renderMovePills();
         updateEvalBar(state.chess.fen());
@@ -245,32 +396,10 @@ function maybeAutoPlayOpponent() {
   }
 }
 
-function handleSquareClick(sq) {
-  if (!state.currentLine || state.lineCompleted || !isPlayerTurn()) return;
-
-  // If clicking a legal target for the currently selected piece
-  if (state.selectedSquare && state.legalTargets.includes(sq)) {
-    attemptPlayerMove(state.selectedSquare, sq);
-    return;
-  }
-
-  const piece = state.chess.get(sq);
-  const myTurnColor = state.currentLine.courseColor === 'white' ? 'w' : 'b';
-
-  if (piece && piece.color === myTurnColor) {
-    state.selectedSquare = sq;
-    const moves = state.chess.moves({ square: sq, verbose: true });
-    state.legalTargets = moves.map((m) => m.to);
-    renderBoard();
-  } else {
-    state.selectedSquare = null;
-    state.legalTargets = [];
-    renderBoard();
-  }
-}
-
+/* ============================================================================
+   4. MOVE VALIDATION & EXECUTION
+   ============================================================================ */
 function attemptPlayerMove(from, to) {
-  // Check pawn promotion
   const movingPiece = state.chess.get(from);
   const isPromotion =
     movingPiece &&
@@ -291,7 +420,6 @@ function executePlayerMove(from, to, promotion) {
   if (!attempt) return;
 
   if (attempt.san === expectedSan) {
-    // Correct move!
     if (!state.madeMistake) {
       state.movesRememberedBeforeMistake += 1;
     }
@@ -302,7 +430,7 @@ function executePlayerMove(from, to, promotion) {
     state.lastMove = { from: attempt.from, to: attempt.to };
     state.moveIndex += 1;
 
-    playTone('move');
+    playChessSound(determineMoveSound(attempt));
     renderBoard();
     renderMovePills();
     updateEvalBar(state.chess.fen());
@@ -313,14 +441,13 @@ function executePlayerMove(from, to, promotion) {
       maybeAutoPlayOpponent();
     }
   } else {
-    // Incorrect move — revert and record mistake
     state.chess.undo();
     state.madeMistake = true;
     state.selectedSquare = null;
     state.legalTargets = [];
     state.errorSquare = to;
 
-    playTone('error');
+    playChessSound('error');
     setStatus(`Incorrect move (${attempt.san}) — try again or use Hint`, 'error');
     renderBoard();
 
@@ -357,7 +484,7 @@ function showPromotionPicker(from, to, color) {
 async function completeCurrentLine() {
   state.lineCompleted = true;
   const passed = !state.madeMistake;
-  playTone('success');
+  playChessSound('success');
 
   if (passed) {
     setStatus('Line mastered! Perfect recall.', 'success');
@@ -390,6 +517,228 @@ async function completeCurrentLine() {
   }
 }
 
+/* ============================================================================
+   5. COORDINATE HELPERS, DRAG-AND-DROP, AND CHESS.COM ARROWS / HIGHLIGHTS
+   ============================================================================ */
+function getSquareFromPoint(clientX, clientY) {
+  const boardEl = document.getElementById('chessboard');
+  if (!boardEl) return null;
+  const rect = boardEl.getBoundingClientRect();
+  if (
+    clientX < rect.left ||
+    clientX > rect.right ||
+    clientY < rect.top ||
+    clientY > rect.bottom
+  ) {
+    return null;
+  }
+  const col = Math.min(7, Math.max(0, Math.floor(((clientX - rect.left) / rect.width) * 8)));
+  const row = Math.min(7, Math.max(0, Math.floor(((clientY - rect.top) / rect.height) * 8)));
+
+  const flipped = state.currentLine && state.currentLine.courseColor === 'black';
+  const fileIdx = flipped ? 7 - col : col;
+  const rankIdx = flipped ? 7 - row : row;
+  return `${FILES[fileIdx]}${RANKS[rankIdx]}`;
+}
+
+function getAnnotationColor(e, isArrow) {
+  if (e.shiftKey) return isArrow ? 'rgba(34, 197, 94, 0.85)' : 'rgba(34, 197, 94, 0.65)';
+  if (e.ctrlKey || e.metaKey) return isArrow ? 'rgba(59, 130, 246, 0.85)' : 'rgba(59, 130, 246, 0.65)';
+  if (e.altKey) return isArrow ? 'rgba(234, 179, 8, 0.85)' : 'rgba(234, 179, 8, 0.65)';
+  // Default chess.com colors: warm orange arrows, coral-red square highlights
+  return isArrow ? 'rgba(255, 170, 0, 0.86)' : 'rgba(235, 97, 80, 0.72)';
+}
+
+function clearAnnotations() {
+  if (state.arrows.length === 0 && state.highlights.size === 0 && !state.arrowDrag) return;
+  state.arrows = [];
+  state.highlights.clear();
+  state.arrowDrag = null;
+  renderAnnotations();
+}
+
+function squareToViewBoxCoords(sq) {
+  const flipped = state.currentLine && state.currentLine.courseColor === 'black';
+  const fileIdx = FILES.indexOf(sq[0]);
+  const rankIdx = RANKS.indexOf(sq[1]);
+  const col = flipped ? 7 - fileIdx : fileIdx;
+  const row = flipped ? 7 - rankIdx : rankIdx;
+  return {
+    col,
+    row,
+    cx: col * 100 + 50,
+    cy: row * 100 + 50,
+  };
+}
+
+function buildStraightArrowPolygon(x1, y1, x2, y2) {
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const len = Math.hypot(dx, dy);
+  if (len < 10) return '';
+
+  const ux = dx / len;
+  const uy = dy / len;
+  const px = -uy;
+  const py = ux;
+
+  const startOffset = 28;
+  const headLen = 40;
+  const headHalfW = 27;
+  const shaftHalfW = 10.5;
+
+  const sx = x1 + ux * startOffset;
+  const sy = y1 + uy * startOffset;
+  const nx = x2 - ux * headLen;
+  const ny = y2 - uy * headLen;
+
+  const pts = [
+    [sx + px * shaftHalfW, sy + py * shaftHalfW],
+    [nx + px * shaftHalfW, ny + py * shaftHalfW],
+    [nx + px * headHalfW, ny + py * headHalfW],
+    [x2, y2],
+    [nx - px * headHalfW, ny - py * headHalfW],
+    [nx - px * shaftHalfW, ny - py * shaftHalfW],
+    [sx - px * shaftHalfW, sy - py * shaftHalfW],
+  ];
+
+  return pts.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(' ');
+}
+
+function renderArrowSvgElement(fromSq, toSq, color, isPreview = false) {
+  const from = squareToViewBoxCoords(fromSq);
+  const to = squareToViewBoxCoords(toSq);
+  const dCol = to.col - from.col;
+  const dRow = to.row - from.row;
+  const opacityAttr = isPreview ? '0.58' : '0.88';
+
+  // Knight L-shaped arrow (chess.com style: 2 squares along primary axis, 1 square perpendicular)
+  const isKnightMove =
+    (Math.abs(dCol) === 2 && Math.abs(dRow) === 1) ||
+    (Math.abs(dCol) === 1 && Math.abs(dRow) === 2);
+
+  if (isKnightMove) {
+    const elbowX = Math.abs(dCol) === 2 ? to.cx : from.cx;
+    const elbowY = Math.abs(dCol) === 2 ? from.cy : to.cy;
+
+    // Shorten start from origin center and stop final leg at arrowhead base
+    const dx1 = elbowX - from.cx;
+    const dy1 = elbowY - from.cy;
+    const len1 = Math.hypot(dx1, dy1);
+    const sx = from.cx + (dx1 / len1) * 26;
+    const sy = from.cy + (dy1 / len1) * 26;
+
+    const dx2 = to.cx - elbowX;
+    const dy2 = to.cy - elbowY;
+    const len2 = Math.hypot(dx2, dy2);
+    const ux2 = dx2 / len2;
+    const uy2 = dy2 / len2;
+    const px2 = -uy2;
+    const py2 = ux2;
+
+    const headLen = 38;
+    const headHalfW = 26;
+    const nx = to.cx - ux2 * headLen;
+    const ny = to.cy - uy2 * headLen;
+
+    const headPts = [
+      `${to.cx.toFixed(1)},${to.cy.toFixed(1)}`,
+      `${(nx + px2 * headHalfW).toFixed(1)},${(ny + py2 * headHalfW).toFixed(1)}`,
+      `${(nx - px2 * headHalfW).toFixed(1)},${(ny - py2 * headHalfW).toFixed(1)}`,
+    ].join(' ');
+
+    return `
+      <g opacity="${opacityAttr}">
+        <polyline
+          points="${sx.toFixed(1)},${sy.toFixed(1)} ${elbowX.toFixed(1)},${elbowY.toFixed(1)} ${nx.toFixed(1)},${ny.toFixed(1)}"
+          fill="none"
+          stroke="${color.replace(/[\d.]+\)$/, '1)')}"
+          stroke-width="21"
+          stroke-linejoin="round"
+          stroke-linecap="butt"
+        />
+        <polygon points="${headPts}" fill="${color.replace(/[\d.]+\)$/, '1)')}" />
+      </g>
+    `;
+  }
+
+  const polyPoints = buildStraightArrowPolygon(from.cx, from.cy, to.cx, to.cy);
+  if (!polyPoints) return '';
+  return `<polygon points="${polyPoints}" fill="${color}" opacity="${opacityAttr}" />`;
+}
+
+function renderAnnotations() {
+  const svg = document.getElementById('boardAnnotations');
+  if (!svg) return;
+
+  let markup = '';
+
+  // 1. Right-click square highlights
+  for (const [sq, color] of state.highlights.entries()) {
+    const { col, row } = squareToViewBoxCoords(sq);
+    markup += `<rect x="${col * 100}" y="${row * 100}" width="100" height="100" fill="${color}" />`;
+  }
+
+  // Live square highlight preview while right-button held on same square
+  if (state.arrowDrag && state.arrowDrag.currentSq === state.arrowDrag.startSq) {
+    const { col, row } = squareToViewBoxCoords(state.arrowDrag.startSq);
+    const previewColor = getAnnotationColor(state.arrowDrag.modifiers, false);
+    markup += `<rect x="${col * 100}" y="${row * 100}" width="100" height="100" fill="${previewColor}" opacity="0.75" />`;
+  }
+
+  // 2. Saved arrows
+  for (const arrow of state.arrows) {
+    markup += renderArrowSvgElement(arrow.from, arrow.to, arrow.color, false);
+  }
+
+  // 3. Live arrow preview while dragging right mouse button
+  if (
+    state.arrowDrag &&
+    state.arrowDrag.currentSq &&
+    state.arrowDrag.currentSq !== state.arrowDrag.startSq
+  ) {
+    const arrowColor = getAnnotationColor(state.arrowDrag.modifiers, true);
+    markup += renderArrowSvgElement(
+      state.arrowDrag.startSq,
+      state.arrowDrag.currentSq,
+      arrowColor,
+      true
+    );
+  }
+
+  svg.innerHTML = markup;
+}
+
+function showDragGhost(pieceKey, clientX, clientY) {
+  const ghost = document.getElementById('dragGhost');
+  const boardRect = document.getElementById('chessboard').getBoundingClientRect();
+  const sqSize = boardRect.width / 8;
+
+  ghost.style.width = `${sqSize}px`;
+  ghost.style.height = `${sqSize}px`;
+  ghost.style.left = `${clientX}px`;
+  ghost.style.top = `${clientY}px`;
+  ghost.innerHTML = PIECE_SVGS[pieceKey] || '';
+  ghost.classList.remove('hidden');
+}
+
+function updateDragGhostPosition(clientX, clientY) {
+  const ghost = document.getElementById('dragGhost');
+  ghost.style.left = `${clientX}px`;
+  ghost.style.top = `${clientY}px`;
+}
+
+function hideDragGhost() {
+  const ghost = document.getElementById('dragGhost');
+  if (ghost) {
+    ghost.classList.add('hidden');
+    ghost.innerHTML = '';
+  }
+}
+
+/* ============================================================================
+   6. BOARD & UI RENDERING
+   ============================================================================ */
 function renderBoard() {
   const boardEl = document.getElementById('chessboard');
   boardEl.innerHTML = '';
@@ -405,6 +754,7 @@ function renderBoard() {
 
       const sqDiv = document.createElement('div');
       sqDiv.className = `square ${isLight ? 'light' : 'dark'}`;
+      sqDiv.dataset.square = sq;
 
       if (state.selectedSquare === sq) sqDiv.classList.add('selected');
       if (state.lastMove && (state.lastMove.from === sq || state.lastMove.to === sq)) {
@@ -412,8 +762,13 @@ function renderBoard() {
       }
       if (state.errorSquare === sq) sqDiv.classList.add('error-flash');
       if (state.hintSquare === sq) sqDiv.classList.add('hint-flash');
+      if (state.drag && state.drag.isDragging && state.drag.fromSq === sq) {
+        sqDiv.classList.add('dragging-origin');
+      }
+      if (state.drag && state.drag.isDragging && state.drag.hoverSq === sq) {
+        sqDiv.classList.add('drag-over');
+      }
 
-      // Rank & file coordinates on edge squares
       if (fIdx === 0) {
         const rankLabel = document.createElement('span');
         rankLabel.className = 'coord-rank';
@@ -439,10 +794,11 @@ function renderBoard() {
         sqDiv.appendChild(marker);
       }
 
-      sqDiv.addEventListener('click', () => handleSquareClick(sq));
       boardEl.appendChild(sqDiv);
     });
   });
+
+  renderAnnotations();
 }
 
 function renderMovePills() {
@@ -475,7 +831,6 @@ async function updateEvalBar(fen) {
       label = `M${Math.abs(mateIn)}`;
     } else {
       const pawns = evalCp / 100;
-      // Smooth sigmoid mapping from centipawns to bar fill percentage
       whitePercent = Math.max(4, Math.min(96, 50 + 50 * (2 / (1 + Math.exp(-0.38 * pawns)) - 1)));
       label = `${pawns > 0 ? '+' : ''}${pawns.toFixed(1)}`;
     }
@@ -496,7 +851,6 @@ function setStatus(text, tone) {
   if (tone === 'error') banner.classList.add('error');
 }
 
-// Render Courses section
 function renderCourses() {
   const grid = document.getElementById('coursesGrid');
   grid.innerHTML = '';
@@ -556,7 +910,6 @@ function renderCourses() {
   }
 }
 
-// Render All Lines table
 function populateCourseFilter() {
   const select = document.getElementById('courseFilterSelect');
   const currentVal = select.value;
@@ -635,7 +988,207 @@ function escapeHtml(str) {
     .replace(/"/g, '&quot;');
 }
 
-// Event Listeners
+/* ============================================================================
+   7. POINTER INTERACTIONS (DRAG PIECES, CLICK MOVE, RIGHT-CLICK ARROWS, RESIZE)
+   ============================================================================ */
+const boardContainer = document.getElementById('boardContainer');
+const resizeHandle = document.getElementById('boardResizeHandle');
+
+// Suppress browser context menu on the board so right-click draws arrows/highlights
+boardContainer.addEventListener('contextmenu', (e) => {
+  e.preventDefault();
+});
+
+boardContainer.addEventListener('dragstart', (e) => {
+  e.preventDefault();
+});
+
+// Corner resize handle pointerdown
+resizeHandle.addEventListener('pointerdown', (e) => {
+  if (e.button !== 0) return;
+  e.preventDefault();
+  e.stopPropagation();
+  const rect = boardContainer.getBoundingClientRect();
+  state.resizeDrag = {
+    startX: e.clientX,
+    startY: e.clientY,
+    startSize: rect.width,
+  };
+  resizeHandle.classList.add('active');
+});
+
+// Board pointerdown (handles both left-click/drag moves AND right-click arrows/highlights)
+boardContainer.addEventListener('pointerdown', (e) => {
+  if (e.target === resizeHandle) return;
+  if (!document.getElementById('promotionOverlay').classList.contains('hidden')) return;
+
+  // RIGHT MOUSE BUTTON -> Start drawing arrow or highlighting square
+  if (e.button === 2) {
+    e.preventDefault();
+    const startSq = getSquareFromPoint(e.clientX, e.clientY);
+    if (!startSq) return;
+    state.arrowDrag = {
+      startSq,
+      currentSq: startSq,
+      modifiers: { shiftKey: e.shiftKey, ctrlKey: e.ctrlKey, metaKey: e.metaKey, altKey: e.altKey },
+    };
+    renderAnnotations();
+    return;
+  }
+
+  // LEFT MOUSE BUTTON / TOUCH -> Clear annotations + handle click/drag piece movement
+  if (e.button !== 0) return;
+  clearAnnotations();
+
+  if (!state.currentLine || state.lineCompleted || !isPlayerTurn()) return;
+
+  const sq = getSquareFromPoint(e.clientX, e.clientY);
+  if (!sq) return;
+
+  // If a piece is already selected and user clicked a valid target square -> execute move immediately
+  if (state.selectedSquare && state.legalTargets.includes(sq)) {
+    attemptPlayerMove(state.selectedSquare, sq);
+    return;
+  }
+
+  const piece = state.chess.get(sq);
+  const myTurnColor = state.currentLine.courseColor === 'white' ? 'w' : 'b';
+
+  if (piece && piece.color === myTurnColor) {
+    const wasAlreadySelected = state.selectedSquare === sq;
+    state.selectedSquare = sq;
+    const moves = state.chess.moves({ square: sq, verbose: true });
+    state.legalTargets = moves.map((m) => m.to);
+
+    state.drag = {
+      fromSq: sq,
+      pieceKey: `${piece.color}${piece.type.toUpperCase()}`,
+      startX: e.clientX,
+      startY: e.clientY,
+      isDragging: false,
+      hoverSq: sq,
+      wasAlreadySelected,
+    };
+
+    renderBoard();
+  } else {
+    state.selectedSquare = null;
+    state.legalTargets = [];
+    renderBoard();
+  }
+});
+
+window.addEventListener('pointermove', (e) => {
+  // 1. Handle Board Corner Resize
+  if (state.resizeDrag) {
+    const delta = Math.max(
+      e.clientX - state.resizeDrag.startX,
+      e.clientY - state.resizeDrag.startY
+    );
+    applyBoardSize(state.resizeDrag.startSize + delta, false);
+    return;
+  }
+
+  // 2. Handle Piece Dragging
+  if (state.drag) {
+    const dist = Math.hypot(e.clientX - state.drag.startX, e.clientY - state.drag.startY);
+    if (!state.drag.isDragging && dist > 5) {
+      state.drag.isDragging = true;
+      showDragGhost(state.drag.pieceKey, e.clientX, e.clientY);
+      renderBoard();
+    }
+    if (state.drag.isDragging) {
+      updateDragGhostPosition(e.clientX, e.clientY);
+      const hoverSq = getSquareFromPoint(e.clientX, e.clientY);
+      if (hoverSq !== state.drag.hoverSq) {
+        state.drag.hoverSq = hoverSq;
+        renderBoard();
+      }
+    }
+  }
+
+  // 3. Handle Right-Click Arrow Dragging
+  if (state.arrowDrag) {
+    const sq = getSquareFromPoint(e.clientX, e.clientY);
+    if (sq && sq !== state.arrowDrag.currentSq) {
+      state.arrowDrag.currentSq = sq;
+      renderAnnotations();
+    }
+  }
+});
+
+window.addEventListener('pointerup', (e) => {
+  // 1. Finish Board Corner Resize
+  if (state.resizeDrag) {
+    const rect = boardContainer.getBoundingClientRect();
+    applyBoardSize(rect.width, true);
+    resizeHandle.classList.remove('active');
+    state.resizeDrag = null;
+    return;
+  }
+
+  // 2. Finish Piece Dragging or Click Selection
+  if (state.drag && e.button === 0) {
+    const dragInfo = state.drag;
+    state.drag = null;
+    hideDragGhost();
+
+    if (dragInfo.isDragging) {
+      const dropSq = getSquareFromPoint(e.clientX, e.clientY);
+      if (dropSq && state.legalTargets.includes(dropSq)) {
+        attemptPlayerMove(dragInfo.fromSq, dropSq);
+      } else if (dropSq === dragInfo.fromSq) {
+        // Dropped back onto origin square: keep selected
+        renderBoard();
+      } else {
+        state.selectedSquare = null;
+        state.legalTargets = [];
+        renderBoard();
+      }
+    } else if (dragInfo.wasAlreadySelected) {
+      // Quick click on an already-selected piece toggles selection off
+      state.selectedSquare = null;
+      state.legalTargets = [];
+      renderBoard();
+    }
+  }
+
+  // 3. Finish Right-Click Arrow or Square Highlight
+  if (state.arrowDrag && e.button === 2) {
+    const { startSq, currentSq, modifiers } = state.arrowDrag;
+    const endSq = getSquareFromPoint(e.clientX, e.clientY) || currentSq || startSq;
+    state.arrowDrag = null;
+
+    if (endSq === startSq) {
+      // Toggle square highlight
+      const color = getAnnotationColor(modifiers, false);
+      if (state.highlights.get(startSq) === color) {
+        state.highlights.delete(startSq);
+      } else {
+        state.highlights.set(startSq, color);
+      }
+    } else {
+      // Toggle arrow
+      const color = getAnnotationColor(modifiers, true);
+      const existingIdx = state.arrows.findIndex(
+        (a) => a.from === startSq && a.to === endSq && a.color === color
+      );
+      if (existingIdx !== -1) {
+        state.arrows.splice(existingIdx, 1);
+      } else {
+        // Replace any arrow between the exact same two squares with the new color
+        state.arrows = state.arrows.filter((a) => !(a.from === startSq && a.to === endSq));
+        state.arrows.push({ from: startSq, to: endSq, color });
+      }
+    }
+
+    renderAnnotations();
+  }
+});
+
+/* ============================================================================
+   8. NAVIGATION & MODAL CONTROLS
+   ============================================================================ */
 document.querySelectorAll('.nav-tab').forEach((btn) => {
   btn.addEventListener('click', () => {
     const view = btn.dataset.view;
@@ -710,7 +1263,6 @@ document.getElementById('soundToggleBtn').addEventListener('click', (e) => {
 document.getElementById('courseFilterSelect').addEventListener('change', renderLinesTable);
 document.getElementById('lineSearchInput').addEventListener('input', renderLinesTable);
 
-// Upload Modal Controls
 const uploadModal = document.getElementById('uploadModal');
 const openModal = () => {
   document.getElementById('uploadError').classList.add('hidden');
@@ -769,5 +1321,6 @@ document.getElementById('uploadForm').addEventListener('submit', async (e) => {
   }
 });
 
-// Initial load
+// Initialize saved board dimensions & load lines
+initBoardSize();
 refreshData(true);
