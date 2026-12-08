@@ -1,1 +1,255 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ChessReps — Opening Trainer</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Navigation Bar -->
+    <header class="topbar">
+      <div class="brand" id="brandHome">
+        <div class="brand-icon">♞</div>
+        <div>
+          <span class="brand-title">ChessReps</span>
+          <span class="brand-sub">Opening Repertoire SRS</span>
+        </div>
+      </div>
 
+      <nav class="nav-tabs" role="tablist">
+        <button class="nav-tab active" data-view="all">
+          <span>ALL</span>
+          <span class="badge" id="navDueBadge">0</span>
+        </button>
+        <button class="nav-tab" data-view="courses">
+          <span>Courses</span>
+          <span class="badge neutral" id="navCoursesBadge">0</span>
+        </button>
+        <button class="nav-tab" data-view="lines">
+          <span>All Lines</span>
+          <span class="badge neutral" id="navLinesBadge">0</span>
+        </button>
+      </nav>
+
+      <div class="topbar-actions">
+        <button class="btn btn-ghost btn-icon" id="soundToggleBtn" title="Toggle Sound">🔊</button>
+        <button class="btn btn-primary" id="openUploadModalBtn">+ Upload PGN</button>
+      </div>
+    </header>
+
+    <!-- Global Stats Strip -->
+    <section class="stats-strip">
+      <div class="stat-card">
+        <div class="stat-label">Due for Review</div>
+        <div class="stat-value accent-emerald" id="statDueLines">0</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">Pass Rate</div>
+        <div class="stat-value accent-indigo" id="statPassRate">0%</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">Avg Moves Remembered</div>
+        <div class="stat-value" id="statAvgMoves">0.0</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">Total Lines / Courses</div>
+        <div class="stat-value" id="statTotals">0 / 0</div>
+      </div>
+    </section>
+
+    <!-- VIEW 1: ALL (Unified Spaced Repetition Trainer) -->
+    <main id="view-all" class="view-section active">
+      <div class="trainer-toolbar">
+        <div class="context-pill">
+          <span class="dot emerald"></span>
+          <span id="trainerContextLabel">Practicing: ALL Courses</span>
+        </div>
+        <div class="mode-switch">
+          <button class="pill-btn active" id="modeDueBtn">Due Only (SRS)</button>
+          <button class="pill-btn" id="modeCramBtn">Practice All Lines</button>
+          <button class="pill-btn hidden" id="resetScopeBtn">Back to ALL</button>
+        </div>
+      </div>
+
+      <!-- Empty / Caught Up State -->
+      <div id="trainerEmptyState" class="empty-card hidden">
+        <div class="empty-icon">🏆</div>
+        <h2 id="emptyTitle">All caught up!</h2>
+        <p id="emptySubtitle">You have reviewed every line due right now. Upload another PGN or switch to Cram mode.</p>
+        <div class="empty-actions">
+          <button class="btn btn-primary" id="emptyCramBtn">Practice All Lines Anyway</button>
+          <button class="btn btn-secondary" id="emptyUploadBtn">+ Upload PGN</button>
+        </div>
+      </div>
+
+      <!-- Active Board + Eval Bar + Line Info -->
+      <div id="trainerWorkspace" class="trainer-grid hidden">
+        <div class="board-stage">
+          <!-- Vertical Stockfish Evaluation Bar -->
+          <div class="eval-bar-wrapper" title="Stockfish Evaluation (White perspective)">
+            <div class="eval-bar" id="evalBar">
+              <div class="eval-fill-white" id="evalFillWhite" style="height: 50%"></div>
+              <span class="eval-score top" id="evalScoreTop">0.0</span>
+              <span class="eval-score bottom" id="evalScoreBottom">0.0</span>
+            </div>
+          </div>
+
+          <!-- Interactive Chessboard -->
+          <div class="board-container">
+            <div class="chessboard" id="chessboard"></div>
+            <div id="promotionOverlay" class="promotion-overlay hidden"></div>
+          </div>
+        </div>
+
+        <!-- Right-hand Trainer Side Panel -->
+        <aside class="trainer-panel">
+          <div class="panel-header">
+            <span class="color-tag" id="lineColorTag">White</span>
+            <span class="course-tag" id="lineCourseTag">Course</span>
+            <span class="queue-counter" id="queueCounter">1 / 1</span>
+          </div>
+
+          <h2 class="line-title" id="lineTitle">1. e4 e5</h2>
+
+          <div class="line-mini-stats">
+            <div>
+              <span class="mini-label">Line Pass Rate</span>
+              <strong id="linePassRate">0%</strong>
+            </div>
+            <div>
+              <span class="mini-label">Avg Remembered</span>
+              <strong id="lineAvgMoves">0.0 / 0</strong>
+            </div>
+            <div>
+              <span class="mini-label">SRS Interval</span>
+              <strong id="lineInterval">New</strong>
+            </div>
+          </div>
+
+          <div class="status-banner" id="statusBanner">Your turn — play the repertoire move</div>
+
+          <div class="moves-box">
+            <div class="moves-box-header">Line Progression</div>
+            <div class="move-pills" id="movePills"></div>
+          </div>
+
+          <div class="panel-controls">
+            <button class="btn btn-secondary" id="hintBtn">💡 Hint</button>
+            <button class="btn btn-secondary" id="retryLineBtn">↺ Restart Line</button>
+            <button class="btn btn-primary hidden" id="nextLineBtn">Next Line →</button>
+          </div>
+        </aside>
+      </div>
+    </main>
+
+    <!-- VIEW 2: COURSES (Each PGN upload = 1 Course) -->
+    <main id="view-courses" class="view-section">
+      <div class="section-header">
+        <div>
+          <h2>Uploaded Courses</h2>
+          <p class="muted">Each PGN upload creates a course with every variation extracted as a separate line.</p>
+        </div>
+        <button class="btn btn-primary" id="coursesUploadBtn">+ Upload PGN Course</button>
+      </div>
+      <div id="coursesGrid" class="courses-grid"></div>
+    </main>
+
+    <!-- VIEW 3: ALL LINES (Table with individual stats) -->
+    <main id="view-lines" class="view-section">
+      <div class="section-header">
+        <div>
+          <h2>All Opening Lines</h2>
+          <p class="muted">Inspect pass rates, average moves remembered, and due status for every branch.</p>
+        </div>
+        <div class="filters-bar">
+          <select id="courseFilterSelect" class="input-select">
+            <option value="">All Courses</option>
+          </select>
+          <input type="text" id="lineSearchInput" class="input-text" placeholder="Filter moves or name..." />
+        </div>
+      </div>
+
+      <div class="table-card">
+        <table class="lines-table">
+          <thead>
+            <tr>
+              <th>Color</th>
+              <th>Line / Variation</th>
+              <th>Course</th>
+              <th>Pass Rate</th>
+              <th>Avg Moves Remembered</th>
+              <th>Status</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody id="linesTableBody"></tbody>
+        </table>
+      </div>
+    </main>
+  </div>
+
+  <!-- Upload PGN Modal -->
+  <div id="uploadModal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>Upload Chess Opening PGN</h3>
+        <button class="btn btn-ghost btn-icon" id="closeUploadModalBtn">✕</button>
+      </div>
+
+      <form id="uploadForm">
+        <div class="form-group">
+          <label for="courseNameInput">Course Name</label>
+          <input
+            type="text"
+            id="courseNameInput"
+            class="input-text full"
+            placeholder="e.g., Caro-Kann Repertoire, Vienna Gambit..."
+            required
+          />
+        </div>
+
+        <div class="form-group">
+          <label>Play As</label>
+          <div class="color-selector">
+            <label class="color-option">
+              <input type="radio" name="playerColor" value="white" checked />
+              <span class="color-box white-box">♔ White</span>
+            </label>
+            <label class="color-option">
+              <input type="radio" name="playerColor" value="black" />
+              <span class="color-box black-box">♚ Black</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label for="pgnFileInput">Choose `.pgn` File (optional)</label>
+          <input type="file" id="pgnFileInput" accept=".pgn,.txt" class="file-input" />
+        </div>
+
+        <div class="form-group">
+          <label for="pgnTextarea">Or Paste PGN Text (each branch becomes a line)</label>
+          <textarea
+            id="pgnTextarea"
+            rows="8"
+            class="input-textarea"
+            placeholder="1. e4 e5 (1... c5 2. Nf3 d6 3. d4) 2. Nf3 Nc6 3. Bb5 *"
+            required
+          ></textarea>
+        </div>
+
+        <div id="uploadError" class="error-banner hidden"></div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" id="cancelUploadBtn">Cancel</button>
+          <button type="submit" class="btn btn-primary" id="submitUploadBtn">Import Lines</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
