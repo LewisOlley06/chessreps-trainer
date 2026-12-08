@@ -1,1 +1,14 @@
-
+{
+  "name": "chessreps-trainer",
+  "version": "1.0.0",
+  "description": "Self-hosted spaced-repetition chess opening trainer with Stockfish eval bar",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "better-sqlite3": "^11.3.0",
+    "chess.js": "^1.0.0-beta.8",
+    "express": "^4.19.2"
+  }
+}
