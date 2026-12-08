@@ -18,6 +18,7 @@
   --sq-highlight: rgba(99, 102, 241, 0.45);
   --sq-last: rgba(245, 158, 11, 0.35);
   --sq-error: rgba(239, 68, 68, 0.65);
+  --board-size: min(520px, 76vw);
 }
 
 * {
@@ -39,7 +40,7 @@ body {
 }
 
 .app-shell {
-  max-width: 1240px;
+  max-width: 1320px;
   margin: 0 auto;
   padding: 16px 20px 48px;
 }
@@ -311,7 +312,7 @@ body {
 /* Trainer Workspace */
 .trainer-grid {
   display: grid;
-  grid-template-columns: auto 1fr;
+  grid-template-columns: auto minmax(310px, 1fr);
   gap: 24px;
   align-items: start;
 }
@@ -324,6 +325,7 @@ body {
   padding: 16px;
   border-radius: 16px;
   border: 1px solid var(--border);
+  position: relative;
 }
 
 /* Eval Bar */
@@ -334,7 +336,7 @@ body {
 
 .eval-bar {
   width: 28px;
-  height: min(520px, 76vw);
+  height: var(--board-size);
   background: #18181b;
   border: 1px solid var(--border);
   border-radius: 6px;
@@ -390,11 +392,14 @@ body {
 /* Chessboard */
 .board-container {
   position: relative;
-  width: min(520px, 76vw);
-  height: min(520px, 76vw);
+  width: var(--board-size);
+  height: var(--board-size);
   border-radius: 8px;
   overflow: hidden;
   box-shadow: 0 12px 28px rgba(0, 0, 0, 0.45);
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .chessboard {
@@ -404,6 +409,7 @@ body {
   grid-template-columns: repeat(8, 1fr);
   grid-template-rows: repeat(8, 1fr);
   user-select: none;
+  -webkit-user-select: none;
 }
 
 .chessboard.shake {
@@ -435,7 +441,8 @@ body {
 .square.selected::after,
 .square.last-move::after,
 .square.error-flash::after,
-.square.hint-flash::after {
+.square.hint-flash::after,
+.square.drag-over::after {
   content: "";
   position: absolute;
   inset: 0;
@@ -458,13 +465,18 @@ body {
   background: rgba(16, 185, 129, 0.55);
 }
 
+.square.drag-over::after {
+  box-shadow: inset 0 0 0 4px rgba(255, 255, 255, 0.72);
+  background: rgba(99, 102, 241, 0.25);
+}
+
 .legal-dot {
   width: 28%;
   height: 28%;
   border-radius: 50%;
   background: rgba(15, 23, 42, 0.32);
   pointer-events: none;
-  z-index: 2;
+  z-index: 3;
 }
 
 .legal-ring {
@@ -473,15 +485,20 @@ body {
   border-radius: 50%;
   border: 4px solid rgba(15, 23, 42, 0.32);
   pointer-events: none;
-  z-index: 2;
+  z-index: 3;
 }
 
 .piece-svg {
   width: 82%;
   height: 82%;
-  z-index: 3;
+  z-index: 4;
   pointer-events: none;
   filter: drop-shadow(0 2px 2px rgba(0, 0, 0, 0.35));
+  transition: opacity 0.1s ease;
+}
+
+.square.dragging-origin .piece-svg {
+  opacity: 0.25;
 }
 
 .coord-rank {
@@ -492,6 +509,7 @@ body {
   font-weight: 700;
   opacity: 0.75;
   pointer-events: none;
+  z-index: 2;
 }
 
 .coord-file {
@@ -502,6 +520,7 @@ body {
   font-weight: 700;
   opacity: 0.75;
   pointer-events: none;
+  z-index: 2;
 }
 
 .square.light .coord-rank,
@@ -512,6 +531,64 @@ body {
 .square.dark .coord-rank,
 .square.dark .coord-file {
   color: #e2e8f0;
+}
+
+/* SVG Arrows & Right-Click Square Highlights Layer */
+.board-annotations {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 5;
+}
+
+/* Chess.com-style Corner Board Resize Handle */
+.board-resize-handle {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 22px;
+  height: 22px;
+  cursor: nwse-resize;
+  z-index: 8;
+  background: linear-gradient(
+    135deg,
+    transparent 45%,
+    rgba(15, 23, 42, 0.65) 46%,
+    rgba(15, 23, 42, 0.65) 56%,
+    transparent 57%,
+    transparent 68%,
+    rgba(15, 23, 42, 0.65) 69%,
+    rgba(15, 23, 42, 0.65) 79%,
+    transparent 80%
+  );
+  border-bottom-right-radius: 8px;
+  opacity: 0.6;
+  transition: opacity 0.15s ease;
+}
+
+.board-resize-handle:hover,
+.board-resize-handle.active {
+  opacity: 1;
+}
+
+/* Floating Dragged Piece Ghost */
+.drag-ghost {
+  position: fixed;
+  top: 0;
+  left: 0;
+  pointer-events: none;
+  z-index: 100;
+  transform: translate(-50%, -50%) scale(1.12);
+  display: grid;
+  place-items: center;
+  filter: drop-shadow(0 8px 14px rgba(0, 0, 0, 0.55));
+}
+
+.drag-ghost .piece-svg {
+  width: 86%;
+  height: 86%;
 }
 
 /* Promotion Picker */
@@ -681,6 +758,13 @@ body {
   display: flex;
   gap: 10px;
   flex-wrap: wrap;
+}
+
+.board-tips {
+  font-size: 0.76rem;
+  color: var(--text-muted);
+  border-top: 1px solid var(--border);
+  padding-top: 10px;
 }
 
 /* Empty State */
@@ -922,7 +1006,7 @@ body {
   gap: 10px;
 }
 
-@media (max-width: 900px) {
+@media (max-width: 960px) {
   .stats-strip {
     grid-template-columns: repeat(2, 1fr);
   }
