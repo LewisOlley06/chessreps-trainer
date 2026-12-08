@@ -86,9 +86,9 @@
 
       <!-- Active Board + Eval Bar + Line Info -->
       <div id="trainerWorkspace" class="trainer-grid hidden">
-        <div class="board-stage">
+        <div class="board-stage" id="boardStage">
           <!-- Vertical Stockfish Evaluation Bar -->
-          <div class="eval-bar-wrapper" title="Stockfish Evaluation (White perspective)">
+          <div class="eval-bar-wrapper" title="Stockfish Evaluation">
             <div class="eval-bar" id="evalBar">
               <div class="eval-fill-white" id="evalFillWhite" style="height: 50%"></div>
               <span class="eval-score top" id="evalScoreTop">0.0</span>
@@ -96,10 +96,22 @@
             </div>
           </div>
 
-          <!-- Interactive Chessboard -->
-          <div class="board-container">
+          <!-- Interactive Chessboard + Annotations + Corner Resize Handle -->
+          <div class="board-container" id="boardContainer">
             <div class="chessboard" id="chessboard"></div>
+            <svg
+              id="boardAnnotations"
+              class="board-annotations"
+              viewBox="0 0 800 800"
+              preserveAspectRatio="none"
+            ></svg>
             <div id="promotionOverlay" class="promotion-overlay hidden"></div>
+            <div
+              id="boardResizeHandle"
+              class="board-resize-handle"
+              title="Drag to resize board"
+              aria-label="Resize board"
+            ></div>
           </div>
         </div>
 
@@ -139,6 +151,10 @@
             <button class="btn btn-secondary" id="hintBtn">💡 Hint</button>
             <button class="btn btn-secondary" id="retryLineBtn">↺ Restart Line</button>
             <button class="btn btn-primary hidden" id="nextLineBtn">Next Line →</button>
+          </div>
+
+          <div class="board-tips">
+            Drag or click pieces to move • Right-click square to highlight • Right-drag to draw arrows (Shift/Ctrl/Alt for colors) • Drag bottom-right corner to resize
           </div>
         </aside>
       </div>
@@ -189,6 +205,9 @@
       </div>
     </main>
   </div>
+
+  <!-- Floating Dragged Piece Ghost -->
+  <div id="dragGhost" class="drag-ghost hidden"></div>
 
   <!-- Upload PGN Modal -->
   <div id="uploadModal" class="modal-backdrop hidden">
