@@ -13,6 +13,7 @@
   --danger: #ef4444;
   --danger-dim: rgba(239, 68, 68, 0.18);
   --amber: #f59e0b;
+  --amber-dim: rgba(245, 158, 11, 0.16);
   --sq-light: #cbd5e1;
   --sq-dark: #475569;
   --sq-highlight: rgba(99, 102, 241, 0.45);
@@ -627,7 +628,7 @@ body {
   padding: 20px;
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 15px;
 }
 
 .panel-header {
@@ -670,6 +671,13 @@ body {
   font-size: 0.82rem;
   color: var(--text-muted);
   font-weight: 600;
+}
+
+.line-title-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
 }
 
 .line-title {
@@ -716,6 +724,95 @@ body {
   color: #fca5a5;
 }
 
+.status-banner.branch {
+  background: var(--amber-dim);
+  border-color: var(--amber);
+  color: #fde68a;
+}
+
+/* Converging Lines Selector */
+.converging-box {
+  background: var(--bg-main);
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  border-radius: 10px;
+  padding: 12px;
+}
+
+.converging-header {
+  font-size: 0.74rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: #fbbf24;
+  font-weight: 700;
+  margin-bottom: 8px;
+}
+
+.converging-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 165px;
+  overflow-y: auto;
+}
+
+.converging-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  text-align: left;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  color: var(--text-main);
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.converging-option:hover {
+  background: var(--bg-card-hover);
+  border-color: var(--amber);
+}
+
+.converging-option.active {
+  border-color: var(--emerald);
+  background: rgba(16, 185, 129, 0.12);
+}
+
+.converging-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.converging-move {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-weight: 700;
+  font-size: 0.84rem;
+  background: var(--bg-main);
+  padding: 2px 7px;
+  border-radius: 5px;
+  color: #fbbf24;
+  flex-shrink: 0;
+}
+
+.converging-name {
+  font-size: 0.83rem;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.converging-meta {
+  font-size: 0.73rem;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
 .moves-box {
   background: var(--bg-main);
   border: 1px solid var(--border);
@@ -735,7 +832,7 @@ body {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
-  max-height: 160px;
+  max-height: 150px;
   overflow-y: auto;
 }
 
@@ -756,7 +853,7 @@ body {
 
 .panel-controls {
   display: flex;
-  gap: 10px;
+  gap: 8px;
   flex-wrap: wrap;
 }
 
@@ -850,6 +947,7 @@ body {
 .course-card-actions {
   display: flex;
   gap: 8px;
+  flex-wrap: wrap;
   margin-top: auto;
 }
 
@@ -907,6 +1005,12 @@ body {
 
 .lines-table tr:last-child td {
   border-bottom: none;
+}
+
+.table-actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: nowrap;
 }
 
 .due-pill {
