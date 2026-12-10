@@ -8,6 +8,9 @@ const BOARD_SIZE_STORAGE_KEY = 'chessreps_board_size';
 const MIN_BOARD_SIZE = 280;
 const MAX_BOARD_SIZE = 860;
 
+const CONVERGENCE_HIGHLIGHT_COLOR = 'rgba(34, 197, 94, 0.56)';
+const CONVERGENCE_ARROW_COLOR = 'rgba(34, 197, 94, 0.86)';
+
 const state = {
   activeView: 'all',
   cramMode: false,
@@ -33,17 +36,18 @@ const state = {
   movesRememberedBeforeMistake: 0,
   lineCompleted: false,
 
-  // Converging branches at current FEN
+  // Converging branches & visual board choices
   convergingBranches: [],
+  convergenceMoves: [], // [{ from, to, san, branch }]
   opponentTimer: null,
 
   // Piece drag-and-drop state
   drag: null,
 
-  // Chess.com-style annotations (arrows & highlighted squares)
+  // User right-click annotations (arrows & highlighted squares)
   arrows: [], // [{ from, to, color }]
   highlights: new Map(), // sq -> color
-  arrowDrag: null, // { startSq, currentSq, color }
+  arrowDrag: null, // { startSq, currentSq, modifiers }
 
   // Board resize drag state
   resizeDrag: null,
@@ -259,10 +263,9 @@ async function refreshData(reloadQueue = false) {
 }
 
 /* ============================================================================
-   4. CONVERGING LINES, TRANSPOSITIONS & NEEDS-WORK PRIORITIZATION
+   4. CONVERGING LINES, TRANSPOSITIONS & VISUAL CHOICE ARROWS
    ============================================================================ */
 function normalizeFen(fen) {
-  // Compare board placement, active color, castling rights, and en passant square
   return String(fen).split(' ').slice(0, 4).join(' ');
 }
 
@@ -283,39 +286,28 @@ function getLineRecallRatio(line) {
 }
 
 function compareLinesByNeedsWork(a, b) {
-  // 1. Due lines always take priority over lines scheduled in the future
   if (a.isDue !== b.isDue) {
     return a.isDue ? -1 : 1;
   }
-
-  // 2. Lower pass rate needs more work
   if (a.passRate !== b.passRate) {
     return a.passRate - b.passRate;
   }
-
-  // 3. Lower SM-2 ease factor indicates recent failures (default 2.5, drops on mistakes)
   const aEase = typeof a.easeFactor === 'number' ? a.easeFactor : 2.5;
   const bEase = typeof b.easeFactor === 'number' ? b.easeFactor : 2.5;
   if (Math.abs(aEase - bEase) > 0.001) {
     return aEase - bEase;
   }
-
-  // 4. Lower fraction of player moves remembered
   const aRecall = getLineRecallRatio(a);
   const bRecall = getLineRecallRatio(b);
   if (Math.abs(aRecall - bRecall) > 0.001) {
     return aRecall - bRecall;
   }
-
-  // 5. Fewer successful repetitions and shorter interval
   if (a.repetitions !== b.repetitions) {
     return a.repetitions - b.repetitions;
   }
   if (a.intervalDays !== b.intervalDays) {
     return a.intervalDays - b.intervalDays;
   }
-
-  // 6. Most overdue timestamp first
   return String(a.nextReviewAt || '').localeCompare(String(b.nextReviewAt || ''));
 }
 
@@ -323,7 +315,6 @@ function pickBranchNeedingMostWork(branches) {
   if (!branches || branches.length === 0) return null;
   if (branches.length === 1) return branches[0];
 
-  // In SRS Due-Only mode, restrict automatic opponent branching to lines actually due if any exist
   let candidates = branches;
   if (!state.cramMode) {
     const dueCandidates = branches.filter((b) => b.line.isDue);
@@ -374,6 +365,38 @@ function findConvergingBranches() {
   return branches.sort((a, b) => compareLinesByNeedsWork(a.line, b.line));
 }
 
+function computeConvergenceMoves() {
+  const branches = findConvergingBranches();
+  state.convergingBranches = branches;
+
+  if (!isPlayerTurn() || state.lineCompleted || branches.length < 2) {
+    state.convergenceMoves = [];
+    return [];
+  }
+
+  const legalMoves = state.chess.moves({ verbose: true });
+  const moveMap = new Map();
+
+  for (const branch of branches) {
+    const verboseMove = legalMoves.find((m) => m.san === branch.nextSan);
+    if (!verboseMove) continue;
+    const key = `${verboseMove.from}-${verboseMove.to}`;
+    if (!moveMap.has(key)) {
+      moveMap.set(key, {
+        from: verboseMove.from,
+        to: verboseMove.to,
+        san: verboseMove.san,
+        branch,
+      });
+    }
+  }
+
+  const distinctMoves = Array.from(moveMap.values());
+  // Only show multi-choice arrows/highlights when there are 2+ different moves to choose from
+  state.convergenceMoves = distinctMoves.length > 1 ? distinctMoves : [];
+  return state.convergenceMoves;
+}
+
 function formatMoveLabelAtPly(san, plyIndex) {
   const moveNum = Math.floor(plyIndex / 2) + 1;
   return plyIndex % 2 === 0 ? `${moveNum}. ${san}` : `${moveNum}... ${san}`;
@@ -417,57 +440,6 @@ function updatePanelLineHeader() {
   document.getElementById('lineAvgMoves').textContent = `${line.avgMovesRemembered.toFixed(1)} / ${line.playerMoveCount}`;
   document.getElementById('lineInterval').textContent =
     line.intervalDays > 0 ? `${line.intervalDays}d` : 'New';
-}
-
-function updateConvergingUI() {
-  const box = document.getElementById('convergingBox');
-  const list = document.getElementById('convergingList');
-  const header = document.getElementById('convergingHeader');
-
-  const branches = findConvergingBranches();
-  state.convergingBranches = branches;
-
-  const distinctNextMoves = new Set(branches.map((b) => b.nextSan));
-
-  // Only show choice UI on the PLAYER'S turn — never allow manual choice on opponent responses
-  if (isPlayerTurn() && branches.length > 1 && distinctNextMoves.size > 1 && !state.lineCompleted) {
-    box.classList.remove('hidden');
-    header.textContent = `Converging Lines (${branches.length} paths — play any or pick below)`;
-
-    list.innerHTML = '';
-    for (const branch of branches) {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = `converging-option ${branch.isCurrent ? 'active' : ''}`;
-      const moveText = formatMoveLabelAtPly(branch.nextSan, branch.moveIndex);
-      const dueText = branch.line.isDue ? 'Due' : `${branch.line.passRate}%`;
-
-      btn.innerHTML = `
-        <div class="converging-left">
-          <span class="converging-move">${escapeHtml(moveText)}</span>
-          <span class="converging-name">${escapeHtml(branch.line.name)}</span>
-        </div>
-        <span class="converging-meta">${escapeHtml(branch.line.courseName)} • ${dueText}</span>
-      `;
-
-      btn.onclick = () => {
-        if (state.lineCompleted || !isPlayerTurn()) return;
-        switchActiveLineToBranch(branch);
-        setStatus(
-          `Switched to "${branch.line.name}" — play ${formatMoveLabelAtPly(branch.nextSan, branch.moveIndex)}`,
-          'neutral'
-        );
-        updateConvergingUI();
-      };
-
-      list.appendChild(btn);
-    }
-  } else {
-    box.classList.add('hidden');
-    list.innerHTML = '';
-  }
-
-  return { branches, distinctCount: distinctNextMoves.size };
 }
 
 /* ============================================================================
@@ -557,18 +529,18 @@ function loadLineIntoBoard(line) {
   updatePanelLineHeader();
 
   document.getElementById('nextLineBtn').classList.add('hidden');
-  setStatus('Your turn — play the repertoire move', 'neutral');
-
   document.getElementById('evalBar').classList.toggle('flipped', line.courseColor === 'black');
 
+  const choices = computeConvergenceMoves();
   renderBoard();
   renderMovePills();
   updateEvalBar(state.chess.fen());
-  const { distinctCount } = updateConvergingUI();
 
   if (isPlayerTurn()) {
-    if (distinctCount > 1) {
-      setStatus(`Your turn — ${distinctCount} converging lines available from this position`, 'branch');
+    if (choices.length > 1) {
+      setStatus(`Your turn — ${choices.length} choices available (highlighted in green)`, 'neutral');
+    } else {
+      setStatus('Your turn — play the repertoire move', 'neutral');
     }
   } else {
     maybeAutoPlayOpponent();
@@ -593,27 +565,25 @@ function executeOpponentMoveForCurrentLine(switchedLine = false) {
     state.lastMove = { from: move.from, to: move.to };
     state.moveIndex += 1;
     playChessSound(determineMoveSound(move));
+
+    const choices = computeConvergenceMoves();
     renderBoard();
     renderMovePills();
     updateEvalBar(state.chess.fen());
 
     if (state.moveIndex >= state.currentLine.moves.length) {
-      updateConvergingUI();
       completeCurrentLine();
+    } else if (choices.length > 1) {
+      setStatus(`Your turn — ${choices.length} choices available (highlighted in green)`, 'neutral');
+    } else if (switchedLine) {
+      const moveLabel = formatMoveLabelAtPly(move.san, playedPly);
+      const statNote =
+        state.currentLine.attempts > 0
+          ? `${state.currentLine.passRate}% pass rate`
+          : 'unpracticed';
+      setStatus(`Your turn — opponent played ${moveLabel} (needs work: ${statNote})`, 'neutral');
     } else {
-      const { distinctCount } = updateConvergingUI();
-      if (distinctCount > 1) {
-        setStatus(`Your turn — ${distinctCount} converging lines available from this position`, 'branch');
-      } else if (switchedLine) {
-        const moveLabel = formatMoveLabelAtPly(move.san, playedPly);
-        const statNote =
-          state.currentLine.attempts > 0
-            ? `${state.currentLine.passRate}% pass rate`
-            : 'unpracticed';
-        setStatus(`Your turn — opponent played ${moveLabel} (needs work: ${statNote})`, 'neutral');
-      } else {
-        setStatus('Your turn — play the repertoire move', 'neutral');
-      }
+      setStatus('Your turn — play the repertoire move', 'neutral');
     }
   }
 }
@@ -621,7 +591,8 @@ function executeOpponentMoveForCurrentLine(switchedLine = false) {
 function maybeAutoPlayOpponent() {
   if (!state.currentLine || state.lineCompleted) return;
   if (state.moveIndex >= state.currentLine.moves.length) {
-    updateConvergingUI();
+    state.convergenceMoves = [];
+    renderAnnotations();
     completeCurrentLine();
     return;
   }
@@ -635,8 +606,8 @@ function maybeAutoPlayOpponent() {
       switchActiveLineToBranch(bestBranch);
     }
 
-    // Never offer a manual branch choice on the opponent's turn
-    updateConvergingUI();
+    state.convergenceMoves = [];
+    renderAnnotations();
     setStatus('Opponent playing...', 'neutral');
 
     state.opponentTimer = setTimeout(() => {
@@ -671,16 +642,17 @@ function executePlayerMove(from, to, promotion) {
   const attempt = state.chess.move({ from, to, promotion });
   if (!attempt) return;
 
-  // Match either the active line OR any converging line on the player's turn
+  // Find all converging lines that play this move, and pick the one needing most work
+  const matchingBranches = branchesAtCurrentPos.filter((b) => b.nextSan === attempt.san);
   let matchedBranch = null;
-  if (attempt.san === expectedSan) {
-    matchedBranch =
-      branchesAtCurrentPos.find((b) => b.line.id === state.currentLine.id) || {
-        line: state.currentLine,
-        moveIndex: state.moveIndex,
-      };
-  } else {
-    matchedBranch = branchesAtCurrentPos.find((b) => b.nextSan === attempt.san) || null;
+
+  if (matchingBranches.length > 0) {
+    matchedBranch = pickBranchNeedingMostWork(matchingBranches);
+  } else if (attempt.san === expectedSan) {
+    matchedBranch = {
+      line: state.currentLine,
+      moveIndex: state.moveIndex,
+    };
   }
 
   if (matchedBranch) {
@@ -697,6 +669,7 @@ function executePlayerMove(from, to, promotion) {
     state.hintSquare = null;
     state.lastMove = { from: attempt.from, to: attempt.to };
     state.moveIndex += 1;
+    state.convergenceMoves = [];
 
     playChessSound(determineMoveSound(attempt));
     renderBoard();
@@ -704,7 +677,6 @@ function executePlayerMove(from, to, promotion) {
     updateEvalBar(state.chess.fen());
 
     if (state.moveIndex >= state.currentLine.moves.length) {
-      updateConvergingUI();
       completeCurrentLine();
     } else {
       maybeAutoPlayOpponent();
@@ -752,6 +724,9 @@ function showPromotionPicker(from, to, color) {
 
 async function completeCurrentLine() {
   state.lineCompleted = true;
+  state.convergenceMoves = [];
+  renderAnnotations();
+
   const passed = !state.madeMistake;
   playChessSound('success');
 
@@ -941,6 +916,19 @@ function renderAnnotations() {
 
   let markup = '';
 
+  // 1. Automatic green destination highlights for converging choices on player's turn
+  if (isPlayerTurn() && !state.lineCompleted && state.convergenceMoves.length > 1) {
+    const highlightedTargets = new Set();
+    for (const choice of state.convergenceMoves) {
+      if (!highlightedTargets.has(choice.to)) {
+        highlightedTargets.add(choice.to);
+        const { col, row } = squareToViewBoxCoords(choice.to);
+        markup += `<rect x="${col * 100}" y="${row * 100}" width="100" height="100" fill="${CONVERGENCE_HIGHLIGHT_COLOR}" />`;
+      }
+    }
+  }
+
+  // 2. User right-click square highlights
   for (const [sq, color] of state.highlights.entries()) {
     const { col, row } = squareToViewBoxCoords(sq);
     markup += `<rect x="${col * 100}" y="${row * 100}" width="100" height="100" fill="${color}" />`;
@@ -952,6 +940,14 @@ function renderAnnotations() {
     markup += `<rect x="${col * 100}" y="${row * 100}" width="100" height="100" fill="${previewColor}" opacity="0.75" />`;
   }
 
+  // 3. Automatic green arrows for converging choices on player's turn
+  if (isPlayerTurn() && !state.lineCompleted && state.convergenceMoves.length > 1) {
+    for (const choice of state.convergenceMoves) {
+      markup += renderArrowSvgElement(choice.from, choice.to, CONVERGENCE_ARROW_COLOR, false);
+    }
+  }
+
+  // 4. User right-drag arrows
   for (const arrow of state.arrows) {
     markup += renderArrowSvgElement(arrow.from, arrow.to, arrow.color, false);
   }
@@ -1113,7 +1109,6 @@ function setStatus(text, tone) {
   banner.className = 'status-banner';
   if (tone === 'success') banner.classList.add('success');
   if (tone === 'error') banner.classList.add('error');
-  if (tone === 'branch') banner.classList.add('branch');
 }
 
 /* ============================================================================
@@ -1151,7 +1146,6 @@ async function renameLine(line) {
   if (state.currentLine && state.currentLine.id === line.id) {
     state.currentLine.name = nextName.trim();
     updatePanelLineHeader();
-    updateConvergingUI();
   }
 }
 
@@ -1380,9 +1374,19 @@ boardContainer.addEventListener('pointerdown', (e) => {
   const sq = getSquareFromPoint(e.clientX, e.clientY);
   if (!sq) return;
 
+  // 1. If a piece is already selected and user clicked a valid target square -> move
   if (state.selectedSquare && state.legalTargets.includes(sq)) {
     attemptPlayerMove(state.selectedSquare, sq);
     return;
+  }
+
+  // 2. If user clicks directly on a green convergence destination square
+  if (!state.selectedSquare && state.convergenceMoves.length > 1) {
+    const matchingChoices = state.convergenceMoves.filter((c) => c.to === sq);
+    if (matchingChoices.length === 1) {
+      attemptPlayerMove(matchingChoices[0].from, matchingChoices[0].to);
+      return;
+    }
   }
 
   const piece = state.chess.get(sq);
@@ -1457,201 +1461,4 @@ window.addEventListener('pointerup', (e) => {
     return;
   }
 
-  if (state.drag && e.button === 0) {
-    const dragInfo = state.drag;
-    state.drag = null;
-    hideDragGhost();
-
-    if (dragInfo.isDragging) {
-      const dropSq = getSquareFromPoint(e.clientX, e.clientY);
-      if (dropSq && state.legalTargets.includes(dropSq)) {
-        attemptPlayerMove(dragInfo.fromSq, dropSq);
-      } else if (dropSq === dragInfo.fromSq) {
-        renderBoard();
-      } else {
-        state.selectedSquare = null;
-        state.legalTargets = [];
-        renderBoard();
-      }
-    } else if (dragInfo.wasAlreadySelected) {
-      state.selectedSquare = null;
-      state.legalTargets = [];
-      renderBoard();
-    }
-  }
-
-  if (state.arrowDrag && e.button === 2) {
-    const { startSq, currentSq, modifiers } = state.arrowDrag;
-    const endSq = getSquareFromPoint(e.clientX, e.clientY) || currentSq || startSq;
-    state.arrowDrag = null;
-
-    if (endSq === startSq) {
-      const color = getAnnotationColor(modifiers, false);
-      if (state.highlights.get(startSq) === color) {
-        state.highlights.delete(startSq);
-      } else {
-        state.highlights.set(startSq, color);
-      }
-    } else {
-      const color = getAnnotationColor(modifiers, true);
-      const existingIdx = state.arrows.findIndex(
-        (a) => a.from === startSq && a.to === endSq && a.color === color
-      );
-      if (existingIdx !== -1) {
-        state.arrows.splice(existingIdx, 1);
-      } else {
-        state.arrows = state.arrows.filter((a) => !(a.from === startSq && a.to === endSq));
-        state.arrows.push({ from: startSq, to: endSq, color });
-      }
-    }
-
-    renderAnnotations();
-  }
-});
-
-/* ============================================================================
-   11. NAVIGATION & MODAL CONTROLS
-   ============================================================================ */
-document.querySelectorAll('.nav-tab').forEach((btn) => {
-  btn.addEventListener('click', () => {
-    const view = btn.dataset.view;
-    switchView(view);
-    if (view === 'all' && state.queue.length === 0) {
-      buildQueueAndStart();
-    }
-  });
-});
-
-document.getElementById('brandHome').addEventListener('click', () => {
-  state.scopedCourseId = null;
-  state.scopedLineId = null;
-  switchView('all');
-  buildQueueAndStart();
-});
-
-document.getElementById('modeDueBtn').addEventListener('click', () => {
-  state.cramMode = false;
-  buildQueueAndStart();
-});
-
-document.getElementById('modeCramBtn').addEventListener('click', () => {
-  state.cramMode = true;
-  buildQueueAndStart();
-});
-
-document.getElementById('resetScopeBtn').addEventListener('click', () => {
-  state.scopedCourseId = null;
-  state.scopedCourseName = null;
-  state.scopedLineId = null;
-  buildQueueAndStart();
-});
-
-document.getElementById('emptyCramBtn').addEventListener('click', () => {
-  state.cramMode = true;
-  buildQueueAndStart();
-});
-
-document.getElementById('hintBtn').addEventListener('click', () => {
-  if (!state.currentLine || state.lineCompleted || !isPlayerTurn()) return;
-  const expectedSan = state.currentLine.moves[state.moveIndex];
-  const legal = state.chess.moves({ verbose: true });
-  const match = legal.find((m) => m.san === expectedSan);
-  if (match) {
-    state.madeMistake = true;
-    state.hintSquare = match.from;
-    setStatus(`Hint: Move the highlighted piece on ${match.from}`, 'neutral');
-    renderBoard();
-  }
-});
-
-document.getElementById('retryLineBtn').addEventListener('click', () => {
-  if (state.currentLine) loadLineIntoBoard(state.currentLine);
-});
-
-document.getElementById('renameCurrentLineBtn').addEventListener('click', () => {
-  if (state.currentLine) renameLine(state.currentLine);
-});
-
-document.getElementById('deleteCurrentLineBtn').addEventListener('click', () => {
-  if (state.currentLine) deleteLineById(state.currentLine, true);
-});
-
-document.getElementById('nextLineBtn').addEventListener('click', () => {
-  state.queueIndex += 1;
-  if (state.queueIndex < state.queue.length) {
-    loadLineIntoBoard(state.queue[state.queueIndex]);
-  } else {
-    state.scopedLineId = null;
-    refreshData(true);
-  }
-});
-
-document.getElementById('soundToggleBtn').addEventListener('click', (e) => {
-  state.soundEnabled = !state.soundEnabled;
-  e.currentTarget.textContent = state.soundEnabled ? '🔊' : '🔇';
-});
-
-document.getElementById('courseFilterSelect').addEventListener('change', renderLinesTable);
-document.getElementById('lineSearchInput').addEventListener('input', renderLinesTable);
-
-const uploadModal = document.getElementById('uploadModal');
-const openModal = () => {
-  document.getElementById('uploadError').classList.add('hidden');
-  uploadModal.classList.remove('hidden');
-};
-const closeModal = () => uploadModal.classList.add('hidden');
-
-document.getElementById('openUploadModalBtn').addEventListener('click', openModal);
-document.getElementById('emptyUploadBtn').addEventListener('click', openModal);
-document.getElementById('coursesUploadBtn').addEventListener('click', openModal);
-document.getElementById('closeUploadModalBtn').addEventListener('click', closeModal);
-document.getElementById('cancelUploadBtn').addEventListener('click', closeModal);
-
-document.getElementById('pgnFileInput').addEventListener('change', async (e) => {
-  const file = e.target.files[0];
-  if (!file) return;
-  const text = await file.text();
-  document.getElementById('pgnTextarea').value = text;
-  const nameInput = document.getElementById('courseNameInput');
-  if (!nameInput.value.trim()) {
-    nameInput.value = file.name.replace(/\.pgn$/i, '');
-  }
-});
-
-document.getElementById('uploadForm').addEventListener('submit', async (e) => {
-  e.preventDefault();
-  const errorEl = document.getElementById('uploadError');
-  const submitBtn = document.getElementById('submitUploadBtn');
-  errorEl.classList.add('hidden');
-  submitBtn.disabled = true;
-  submitBtn.textContent = 'Importing...';
-
-  try {
-    const name = document.getElementById('courseNameInput').value;
-    const color = document.querySelector('input[name="playerColor"]:checked').value;
-    const pgnText = document.getElementById('pgnTextarea').value;
-
-    await api('/api/courses', {
-      method: 'POST',
-      body: JSON.stringify({ name, color, pgnText }),
-    });
-
-    document.getElementById('uploadForm').reset();
-    closeModal();
-    state.scopedCourseId = null;
-    state.scopedLineId = null;
-    state.cramMode = false;
-    switchView('all');
-    await refreshData(true);
-  } catch (err) {
-    errorEl.textContent = err.message;
-    errorEl.classList.remove('hidden');
-  } finally {
-    submitBtn.disabled = false;
-    submitBtn.textContent = 'Import Lines';
-  }
-});
-
-// Initialize saved board dimensions & load lines
-initBoardSize();
-refreshData(true);
+  if (state.drag && e.
