@@ -1461,4 +1461,201 @@ window.addEventListener('pointerup', (e) => {
     return;
   }
 
-  if (state.drag && e.
+  if (state.drag && e.button === 0) {
+    const dragInfo = state.drag;
+    state.drag = null;
+    hideDragGhost();
+
+    if (dragInfo.isDragging) {
+      const dropSq = getSquareFromPoint(e.clientX, e.clientY);
+      if (dropSq && state.legalTargets.includes(dropSq)) {
+        attemptPlayerMove(dragInfo.fromSq, dropSq);
+      } else if (dropSq === dragInfo.fromSq) {
+        renderBoard();
+      } else {
+        state.selectedSquare = null;
+        state.legalTargets = [];
+        renderBoard();
+      }
+    } else if (dragInfo.wasAlreadySelected) {
+      state.selectedSquare = null;
+      state.legalTargets = [];
+      renderBoard();
+    }
+  }
+
+  if (state.arrowDrag && e.button === 2) {
+    const { startSq, currentSq, modifiers } = state.arrowDrag;
+    const endSq = getSquareFromPoint(e.clientX, e.clientY) || currentSq || startSq;
+    state.arrowDrag = null;
+
+    if (endSq === startSq) {
+      const color = getAnnotationColor(modifiers, false);
+      if (state.highlights.get(startSq) === color) {
+        state.highlights.delete(startSq);
+      } else {
+        state.highlights.set(startSq, color);
+      }
+    } else {
+      const color = getAnnotationColor(modifiers, true);
+      const existingIdx = state.arrows.findIndex(
+        (a) => a.from === startSq && a.to === endSq && a.color === color
+      );
+      if (existingIdx !== -1) {
+        state.arrows.splice(existingIdx, 1);
+      } else {
+        state.arrows = state.arrows.filter((a) => !(a.from === startSq && a.to === endSq));
+        state.arrows.push({ from: startSq, to: endSq, color });
+      }
+    }
+
+    renderAnnotations();
+  }
+});
+
+/* ============================================================================
+   11. NAVIGATION & MODAL CONTROLS
+   ============================================================================ */
+document.querySelectorAll('.nav-tab').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const view = btn.dataset.view;
+    switchView(view);
+    if (view === 'all' && state.queue.length === 0) {
+      buildQueueAndStart();
+    }
+  });
+});
+
+document.getElementById('brandHome').addEventListener('click', () => {
+  state.scopedCourseId = null;
+  state.scopedLineId = null;
+  switchView('all');
+  buildQueueAndStart();
+});
+
+document.getElementById('modeDueBtn').addEventListener('click', () => {
+  state.cramMode = false;
+  buildQueueAndStart();
+});
+
+document.getElementById('modeCramBtn').addEventListener('click', () => {
+  state.cramMode = true;
+  buildQueueAndStart();
+});
+
+document.getElementById('resetScopeBtn').addEventListener('click', () => {
+  state.scopedCourseId = null;
+  state.scopedCourseName = null;
+  state.scopedLineId = null;
+  buildQueueAndStart();
+});
+
+document.getElementById('emptyCramBtn').addEventListener('click', () => {
+  state.cramMode = true;
+  buildQueueAndStart();
+});
+
+document.getElementById('hintBtn').addEventListener('click', () => {
+  if (!state.currentLine || state.lineCompleted || !isPlayerTurn()) return;
+  const expectedSan = state.currentLine.moves[state.moveIndex];
+  const legal = state.chess.moves({ verbose: true });
+  const match = legal.find((m) => m.san === expectedSan);
+  if (match) {
+    state.madeMistake = true;
+    state.hintSquare = match.from;
+    setStatus(`Hint: Move the highlighted piece on ${match.from}`, 'neutral');
+    renderBoard();
+  }
+});
+
+document.getElementById('retryLineBtn').addEventListener('click', () => {
+  if (state.currentLine) loadLineIntoBoard(state.currentLine);
+});
+
+document.getElementById('renameCurrentLineBtn').addEventListener('click', () => {
+  if (state.currentLine) renameLine(state.currentLine);
+});
+
+document.getElementById('deleteCurrentLineBtn').addEventListener('click', () => {
+  if (state.currentLine) deleteLineById(state.currentLine, true);
+});
+
+document.getElementById('nextLineBtn').addEventListener('click', () => {
+  state.queueIndex += 1;
+  if (state.queueIndex < state.queue.length) {
+    loadLineIntoBoard(state.queue[state.queueIndex]);
+  } else {
+    state.scopedLineId = null;
+    refreshData(true);
+  }
+});
+
+document.getElementById('soundToggleBtn').addEventListener('click', (e) => {
+  state.soundEnabled = !state.soundEnabled;
+  e.currentTarget.textContent = state.soundEnabled ? '🔊' : '🔇';
+});
+
+document.getElementById('courseFilterSelect').addEventListener('change', renderLinesTable);
+document.getElementById('lineSearchInput').addEventListener('input', renderLinesTable);
+
+const uploadModal = document.getElementById('uploadModal');
+const openModal = () => {
+  document.getElementById('uploadError').classList.add('hidden');
+  uploadModal.classList.remove('hidden');
+};
+const closeModal = () => uploadModal.classList.add('hidden');
+
+document.getElementById('openUploadModalBtn').addEventListener('click', openModal);
+document.getElementById('emptyUploadBtn').addEventListener('click', openModal);
+document.getElementById('coursesUploadBtn').addEventListener('click', openModal);
+document.getElementById('closeUploadModalBtn').addEventListener('click', closeModal);
+document.getElementById('cancelUploadBtn').addEventListener('click', closeModal);
+
+document.getElementById('pgnFileInput').addEventListener('change', async (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+  const text = await file.text();
+  document.getElementById('pgnTextarea').value = text;
+  const nameInput = document.getElementById('courseNameInput');
+  if (!nameInput.value.trim()) {
+    nameInput.value = file.name.replace(/\.pgn$/i, '');
+  }
+});
+
+document.getElementById('uploadForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const errorEl = document.getElementById('uploadError');
+  const submitBtn = document.getElementById('submitUploadBtn');
+  errorEl.classList.add('hidden');
+  submitBtn.disabled = true;
+  submitBtn.textContent = 'Importing...';
+
+  try {
+    const name = document.getElementById('courseNameInput').value;
+    const color = document.querySelector('input[name="playerColor"]:checked').value;
+    const pgnText = document.getElementById('pgnTextarea').value;
+
+    await api('/api/courses', {
+      method: 'POST',
+      body: JSON.stringify({ name, color, pgnText }),
+    });
+
+    document.getElementById('uploadForm').reset();
+    closeModal();
+    state.scopedCourseId = null;
+    state.scopedLineId = null;
+    state.cramMode = false;
+    switchView('all');
+    await refreshData(true);
+  } catch (err) {
+    errorEl.textContent = err.message;
+    errorEl.classList.remove('hidden');
+  } finally {
+    submitBtn.disabled = false;
+    submitBtn.textContent = 'Import Lines';
+  }
+});
+
+// Initialize saved board dimensions & load lines
+initBoardSize();
+refreshData(true);
