@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ChessReps — Opening Trainer</title>
+  <title>Repertoire — Opening Trainer</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
@@ -13,7 +13,7 @@
       <div class="brand" id="brandHome">
         <div class="brand-icon">♞</div>
         <div>
-          <span class="brand-title">ChessReps</span>
+          <span class="brand-title">Repertoire</span>
           <span class="brand-sub">Opening Repertoire SRS</span>
         </div>
       </div>
@@ -123,7 +123,16 @@
             <span class="queue-counter" id="queueCounter">1 / 1</span>
           </div>
 
-          <h2 class="line-title" id="lineTitle">1. e4 e5</h2>
+          <div class="line-title-row">
+            <h2 class="line-title" id="lineTitle">1. e4 e5</h2>
+            <button
+              class="btn btn-ghost btn-icon btn-sm"
+              id="renameCurrentLineBtn"
+              title="Rename opening line"
+            >
+              ✏️
+            </button>
+          </div>
 
           <div class="line-mini-stats">
             <div>
@@ -142,6 +151,12 @@
 
           <div class="status-banner" id="statusBanner">Your turn — play the repertoire move</div>
 
+          <!-- Converging Lines / Transposition Branch Selector -->
+          <div id="convergingBox" class="converging-box hidden">
+            <div class="converging-header" id="convergingHeader">Converging Lines — Choose Path</div>
+            <div class="converging-list" id="convergingList"></div>
+          </div>
+
           <div class="moves-box">
             <div class="moves-box-header">Line Progression</div>
             <div class="move-pills" id="movePills"></div>
@@ -150,6 +165,7 @@
           <div class="panel-controls">
             <button class="btn btn-secondary" id="hintBtn">💡 Hint</button>
             <button class="btn btn-secondary" id="retryLineBtn">↺ Restart Line</button>
+            <button class="btn btn-danger" id="deleteCurrentLineBtn" title="Delete this line">🗑️ Delete</button>
             <button class="btn btn-primary hidden" id="nextLineBtn">Next Line →</button>
           </div>
 
@@ -177,7 +193,7 @@
       <div class="section-header">
         <div>
           <h2>All Opening Lines</h2>
-          <p class="muted">Inspect pass rates, average moves remembered, and due status for every branch.</p>
+          <p class="muted">Inspect pass rates, average moves remembered, rename, delete, or practice any branch.</p>
         </div>
         <div class="filters-bar">
           <select id="courseFilterSelect" class="input-select">
@@ -197,7 +213,7 @@
               <th>Pass Rate</th>
               <th>Avg Moves Remembered</th>
               <th>Status</th>
-              <th>Action</th>
+              <th>Actions</th>
             </tr>
           </thead>
           <tbody id="linesTableBody"></tbody>
@@ -219,7 +235,7 @@
 
       <form id="uploadForm">
         <div class="form-group">
-          <label for="courseNameInput">Course Name</label>
+          <label for="courseNameInput">Course / Opening Name</label>
           <input
             type="text"
             id="courseNameInput"
