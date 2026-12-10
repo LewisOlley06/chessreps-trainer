@@ -126,6 +126,20 @@ app.post('/api/courses', (req, res) => {
   }
 });
 
+// Rename a course / opening set
+app.patch('/api/courses/:id', (req, res) => {
+  const id = Number(req.params.id);
+  const { name } = req.body;
+  if (!name || !name.trim()) {
+    return res.status(400).json({ error: 'Opening name is required.' });
+  }
+  const info = db.prepare('UPDATE courses SET name = ? WHERE id = ?').run(name.trim(), id);
+  if (info.changes === 0) {
+    return res.status(404).json({ error: 'Course not found.' });
+  }
+  res.json({ id, name: name.trim() });
+});
+
 // Delete a course and its lines
 app.delete('/api/courses/:id', (req, res) => {
   const id = Number(req.params.id);
@@ -185,6 +199,30 @@ app.get('/api/lines', (req, res) => {
   }));
 
   res.json(lines);
+});
+
+// Rename an individual opening line
+app.patch('/api/lines/:id', (req, res) => {
+  const id = Number(req.params.id);
+  const { name } = req.body;
+  if (!name || !name.trim()) {
+    return res.status(400).json({ error: 'Line name is required.' });
+  }
+  const info = db.prepare('UPDATE lines SET name = ? WHERE id = ?').run(name.trim(), id);
+  if (info.changes === 0) {
+    return res.status(404).json({ error: 'Line not found.' });
+  }
+  res.json({ id, name: name.trim() });
+});
+
+// Delete an individual opening line
+app.delete('/api/lines/:id', (req, res) => {
+  const id = Number(req.params.id);
+  const info = db.prepare('DELETE FROM lines WHERE id = ?').run(id);
+  if (info.changes === 0) {
+    return res.status(404).json({ error: 'Line not found.' });
+  }
+  res.json({ deleted: true });
 });
 
 // Record review outcome and compute SM-2 next review schedule
