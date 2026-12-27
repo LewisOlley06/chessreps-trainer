@@ -4,15 +4,712 @@ import { PIECE_SVGS } from './pieces.js';
 const FILES = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'];
 const RANKS = ['8', '7', '6', '5', '4', '3', '2', '1'];
 
-const BOARD_SIZE_STORAGE_KEY = 'chessreps_board_size';
+const BOARD_SIZE_STORAGE_KEY = 'chessrs_board_size';
+const LEGACY_BOARD_SIZE_STORAGE_KEY = 'chessreps_board_size';
 const MIN_BOARD_SIZE = 280;
 const MAX_BOARD_SIZE = 860;
 
 const CONVERGENCE_HIGHLIGHT_COLOR = 'rgba(34, 197, 94, 0.56)';
 const CONVERGENCE_ARROW_COLOR = 'rgba(34, 197, 94, 0.86)';
+const PUZZLE_UPLOAD_CHUNK_SIZE = 500;
+
+/* ============================================================================
+   PGN NUMERIC ANNOTATION GLYPHS ($ NOTATIONS)
+   ============================================================================ */
+const NAG_MAP = {
+  1: { symbol: '!', label: 'Good move', category: 'good' },
+  2: { symbol: '?', label: 'Mistake', category: 'mistake' },
+  3: { symbol: '!!', label: 'Brilliant move', category: 'brilliant' },
+  4: { symbol: '??', label: 'Blunder', category: 'blunder' },
+  5: { symbol: '!?', label: 'Interesting move', category: 'interesting' },
+  6: { symbol: '?!', label: 'Dubious move', category: 'dubious' },
+  7: { symbol: '□', label: 'Forced move', category: 'other' },
+  10: { symbol: '=', label: 'Equal position', category: 'other' },
+  13: { symbol: '∞', label: 'Unclear position', category: 'other' },
+  14: { symbol: '+=', label: 'White is slightly better', category: 'other' },
+  15: { symbol: '=+', label: 'Black is slightly better', category: 'other' },
+  16: { symbol: '±', label: 'White is clearly better', category: 'other' },
+  17: { symbol: '∓', label: 'Black is clearly better', category: 'other' },
+  18: { symbol: '+-', label: 'White is winning', category: 'other' },
+  19: { symbol: '-+', label: 'Black is winning', category: 'other' },
+  22: { symbol: '⨀', label: 'Zugzwang', category: 'other' },
+  23: { symbol: '⨀', label: 'Zugzwang', category: 'other' },
+  32: { symbol: '⟳', label: 'Development advantage', category: 'other' },
+  33: { symbol: '⟳', label: 'Development advantage', category: 'other' },
+  36: { symbol: '→', label: 'Initiative', category: 'other' },
+  37: { symbol: '→', label: 'Initiative', category: 'other' },
+  40: { symbol: '↑', label: 'Attack', category: 'other' },
+  41: { symbol: '↑', label: 'Attack', category: 'other' },
+  132: { symbol: '⇄', label: 'Counterplay', category: 'other' },
+  133: { symbol: '⇄', label: 'Counterplay', category: 'other' },
+  140: { symbol: '∆', label: 'With the idea', category: 'other' },
+  142: { symbol: '⌓', label: 'Better is', category: 'other' },
+  146: { symbol: 'N', label: 'Novelty', category: 'other' },
+};
+
+const SYMBOL_TO_NAG_NUM = {
+  '!': 1,
+  '?': 2,
+  '!!': 3,
+  '??': 4,
+  '!?': 5,
+  '?!': 6,
+};
+
+const MISTAKE_PRIORITY = {
+  blunder: 3,
+  mistake: 2,
+  dubious: 1,
+};
+
+const ALL_NAG_PRIORITY = {
+  blunder: 6,
+  mistake: 5,
+  dubious: 4,
+  brilliant: 3,
+  good: 2,
+  interesting: 1,
+  other: 0,
+};
+
+function parseNagToken(token) {
+  if (token === null || token === undefined) return null;
+  if (typeof token === 'object' && token.code && token.symbol) return token;
+
+  let num = null;
+  if (typeof token === 'number' && Number.isInteger(token) && token > 0) {
+    num = token;
+  } else {
+    const raw = String(token).trim();
+    if (!raw) return null;
+    const dollarMatch = raw.match(/^\$(\d+)$/);
+    if (dollarMatch) {
+      num = Number(dollarMatch[1]);
+    } else if (SYMBOL_TO_NAG_NUM[raw]) {
+      num = SYMBOL_TO_NAG_NUM[raw];
+    } else {
+      return null;
+    }
+  }
+
+  const info = NAG_MAP[num];
+  if (info) {
+    return {
+      code: `$${num}`,
+      num,
+      symbol: info.symbol,
+      label: info.label,
+      category: info.category,
+    };
+  }
+  return {
+    code: `$${num}`,
+    num,
+    symbol: `$${num}`,
+    label: `Annotation $${num}`,
+    category: 'other',
+  };
+}
+
+function addNagToSlot(nagsByPly, plyIdx, token) {
+  if (plyIdx < 0) return;
+  const parsed = parseNagToken(token);
+  if (!parsed) return;
+  if (!Array.isArray(nagsByPly[plyIdx])) {
+    nagsByPly[plyIdx] = [];
+  }
+  if (!nagsByPly[plyIdx].some((n) => n.code === parsed.code)) {
+    nagsByPly[plyIdx].push(parsed);
+  }
+}
+
+function extractNagsFromPgnString(pgn, expectedMoveCount) {
+  if (!pgn || typeof pgn !== 'string') return null;
+
+  let cleaned = pgn
+    .replace(/\[[^\]]*\]/g, ' ')
+    .replace(/\{[^}]*\}/g, ' ')
+    .replace(/;[^\r\n]*/g, ' ');
+
+  let prev;
+  do {
+    prev = cleaned;
+    cleaned = cleaned.replace(/\([^()]*\)/g, ' ');
+  } while (cleaned !== prev);
+
+  const tokens = cleaned.trim().split(/\s+/).filter(Boolean);
+  const extracted = [];
+  let moveCount = 0;
+
+  for (const tok of tokens) {
+    if (/^(1-0|0-1|1\/2-1\/2|\*)$/.test(tok)) continue;
+    if (/^\d+\.+$/.test(tok) || /^\.{2,}$/.test(tok)) continue;
+
+    if (/^\$\d+$/.test(tok)) {
+      addNagToSlot(extracted, moveCount - 1, tok);
+      continue;
+    }
+
+    const glyphMatch = tok.match(/^(.+?)([!?]{1,2})$/);
+    if (glyphMatch) {
+      addNagToSlot(extracted, moveCount, glyphMatch[2]);
+    }
+    moveCount += 1;
+  }
+
+  return moveCount === expectedMoveCount ? extracted : null;
+}
+
+function normalizeNagMatrix(rawNags, moveCount) {
+  const matrix = Array.from({ length: moveCount }, () => []);
+  if (Array.isArray(rawNags)) {
+    rawNags.forEach((entry, idx) => {
+      if (idx >= moveCount || !entry) return;
+      if (Array.isArray(entry)) {
+        entry.forEach((tok) => addNagToSlot(matrix, idx, tok));
+      } else {
+        addNagToSlot(matrix, idx, entry);
+      }
+    });
+  } else if (rawNags && typeof rawNags === 'object') {
+    for (const [key, entry] of Object.entries(rawNags)) {
+      const idx = Number(key);
+      if (!Number.isInteger(idx) || idx < 0 || idx >= moveCount) continue;
+      if (Array.isArray(entry)) {
+        entry.forEach((tok) => addNagToSlot(matrix, idx, tok));
+      } else {
+        addNagToSlot(matrix, idx, entry);
+      }
+    }
+  }
+  return matrix;
+}
+
+function normalizeLine(rawLine) {
+  const line = { ...rawLine };
+  const rawMoves = Array.isArray(rawLine.moves) ? rawLine.moves : [];
+  const rawFens = Array.isArray(rawLine.fens) ? rawLine.fens : [];
+
+  const cleanMoves = [];
+  const keptIndices = [];
+  const nagsByPly = [];
+
+  for (let i = 0; i < rawMoves.length; i++) {
+    const rawMove = String(rawMoves[i] ?? '').trim();
+    if (!rawMove) continue;
+
+    if (/^\$\d+$/.test(rawMove) || SYMBOL_TO_NAG_NUM[rawMove]) {
+      addNagToSlot(nagsByPly, cleanMoves.length - 1, rawMove);
+      continue;
+    }
+
+    const parts = rawMove.split(/\s+/);
+    let sanToken = parts[0];
+    const inlineTokens = parts.slice(1);
+
+    const glyphMatch = sanToken.match(/^(.+?)([!?]{1,2})$/);
+    if (glyphMatch) {
+      sanToken = glyphMatch[1];
+      inlineTokens.unshift(glyphMatch[2]);
+    }
+
+    const newIdx = cleanMoves.length;
+    cleanMoves.push(sanToken);
+    keptIndices.push(i);
+
+    for (const tok of inlineTokens) {
+      addNagToSlot(nagsByPly, newIdx, tok);
+    }
+  }
+
+  let cleanFens = rawFens;
+  if (rawMoves.length !== cleanMoves.length && rawFens.length === rawMoves.length) {
+    cleanFens = keptIndices.map((idx) => rawFens[idx]);
+  }
+
+  const externalNags = rawLine.nags ?? rawLine.moveNags ?? rawLine.annotations;
+  const externalMatrix = normalizeNagMatrix(externalNags, cleanMoves.length);
+  externalMatrix.forEach((arr, idx) => {
+    arr.forEach((nag) => addNagToSlot(nagsByPly, idx, nag));
+  });
+
+  const hasAnyNag = nagsByPly.some((arr) => Array.isArray(arr) && arr.length > 0);
+  if (!hasAnyNag && typeof rawLine.pgn === 'string') {
+    const fromPgn = extractNagsFromPgnString(rawLine.pgn, cleanMoves.length);
+    if (fromPgn) {
+      fromPgn.forEach((arr, idx) => {
+        if (Array.isArray(arr)) {
+          arr.forEach((nag) => addNagToSlot(nagsByPly, idx, nag));
+        }
+      });
+    }
+  }
+
+  line.moves = cleanMoves;
+  line.fens = cleanFens;
+  line.nags = Array.from({ length: cleanMoves.length }, (_, idx) => nagsByPly[idx] || []);
+  return line;
+}
+
+function normalizePuzzle(rawPuzzle) {
+  const moves = Array.isArray(rawPuzzle.moves) ? rawPuzzle.moves.map((m) => String(m).trim()) : [];
+  const startFen = rawPuzzle.startFen || new Chess().fen();
+  const setupFirstMove = Boolean(rawPuzzle.setupFirstMove);
+  const playerColor = rawPuzzle.playerColor === 'black' ? 'black' : 'white';
+
+  return {
+    id: rawPuzzle.id,
+    packId: rawPuzzle.packId,
+    packName: rawPuzzle.packName || 'Uploaded Puzzles',
+    externalId: rawPuzzle.externalId || null,
+    name: rawPuzzle.name || `Puzzle #${rawPuzzle.id}`,
+    startFen,
+    moves,
+    nags: normalizeNagMatrix(rawPuzzle.nags, moves.length),
+    playerColor,
+    setupFirstMove,
+    rating: Number.isFinite(Number(rawPuzzle.rating)) && Number(rawPuzzle.rating) > 0
+      ? Number(rawPuzzle.rating)
+      : null,
+    themes: rawPuzzle.themes || '',
+    seen: Boolean(rawPuzzle.seen),
+    shownAt: rawPuzzle.shownAt || null,
+    completedAt: rawPuzzle.completedAt || null,
+    status: rawPuzzle.status || 'unseen', // 'unseen' | 'solved' | 'skipped'
+    passed: Boolean(rawPuzzle.passed),
+    timeMs:
+      rawPuzzle.timeMs !== null && rawPuzzle.timeMs !== undefined && Number.isFinite(Number(rawPuzzle.timeMs))
+        ? Number(rawPuzzle.timeMs)
+        : null,
+  };
+}
+
+function getMoveNags(item, plyIndex) {
+  if (!item || !Array.isArray(item.nags) || plyIndex < 0) return [];
+  return item.nags[plyIndex] || [];
+}
+
+function getPrimaryMistakeNag(nags) {
+  if (!Array.isArray(nags) || nags.length === 0) return null;
+  let best = null;
+  for (const nag of nags) {
+    const p = MISTAKE_PRIORITY[nag.category] || 0;
+    if (p > 0 && (!best || p > (MISTAKE_PRIORITY[best.category] || 0))) {
+      best = nag;
+    }
+  }
+  return best;
+}
+
+function getPrimaryNag(nags) {
+  if (!Array.isArray(nags) || nags.length === 0) return null;
+  let best = nags[0];
+  for (let i = 1; i < nags.length; i++) {
+    const curP = ALL_NAG_PRIORITY[nags[i].category] ?? 0;
+    const bestP = ALL_NAG_PRIORITY[best.category] ?? 0;
+    if (curP > bestP) best = nags[i];
+  }
+  return best;
+}
+
+function renderTextWithNagHtml(str) {
+  const text = String(str ?? '');
+  return text
+    .split(/(\$\d{1,3})/g)
+    .map((part) => {
+      if (/^\$\d{1,3}$/.test(part)) {
+        const nag = parseNagToken(part);
+        if (nag) {
+          const title = escapeHtml(`${nag.label} (${nag.code})`);
+          return `<span class="move-nag nag-${nag.category}" title="${title}">${escapeHtml(nag.symbol)}</span>`;
+        }
+      }
+      return escapeHtml(part);
+    })
+    .join('');
+}
+
+function getLineNagSearchText(line) {
+  const parts = [];
+  if (Array.isArray(line.nags)) {
+    for (const arr of line.nags) {
+      for (const nag of arr) {
+        parts.push(nag.code, nag.symbol, nag.label, nag.category);
+      }
+    }
+  }
+  return parts.join(' ').toLowerCase();
+}
+
+function renderLineMistakeSummaryHtml(line) {
+  if (!Array.isArray(line.nags)) return '';
+  const counts = new Map();
+  for (const arr of line.nags) {
+    for (const nag of arr) {
+      if (!MISTAKE_PRIORITY[nag.category]) continue;
+      const existing = counts.get(nag.code) || { nag, count: 0 };
+      existing.count += 1;
+      counts.set(nag.code, existing);
+    }
+  }
+  if (counts.size === 0) return '';
+
+  const ordered = Array.from(counts.values()).sort(
+    (a, b) => (MISTAKE_PRIORITY[b.nag.category] || 0) - (MISTAKE_PRIORITY[a.nag.category] || 0)
+  );
+
+  return ` <span class="line-nag-summary">${ordered
+    .map(({ nag, count }) => {
+      const label =
+        count > 1 ? `${count} ${nag.label.toLowerCase()}s (${nag.code})` : `${nag.label} (${nag.code})`;
+      const text = count > 1 ? `${nag.symbol}×${count}` : nag.symbol;
+      return `<span class="move-nag nag-${nag.category}" title="${escapeHtml(label)}">${escapeHtml(text)}</span>`;
+    })
+    .join(' ')}</span>`;
+}
+
+/* ============================================================================
+   PUZZLE PARSING (PGN WITH [FEN] & LICHESS CSV)
+   ============================================================================ */
+function formatDuration(ms) {
+  if (ms === null || ms === undefined || !Number.isFinite(ms) || ms < 0) return '—';
+  if (ms < 60000) return `${(ms / 1000).toFixed(1)}s`;
+  const totalSec = Math.round(ms / 1000);
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return `${mins}m ${String(secs).padStart(2, '0')}s`;
+}
+
+function getStartMoveMeta(fen) {
+  const parts = String(fen || '').trim().split(/\s+/);
+  const isBlack = parts[1] === 'b';
+  const moveNum = Math.max(1, parseInt(parts[5], 10) || 1);
+  return { isBlack, moveNum };
+}
+
+function applyFlexibleMove(chess, token) {
+  const clean = String(token || '').trim();
+  if (!clean) return null;
+  if (/^[a-h][1-8][a-h][1-8][qrbn]?$/i.test(clean)) {
+    const moveObj = {
+      from: clean.slice(0, 2).toLowerCase(),
+      to: clean.slice(2, 4).toLowerCase(),
+    };
+    if (clean.length === 5) moveObj.promotion = clean[4].toLowerCase();
+    try {
+      return chess.move(moveObj);
+    } catch {
+      return null;
+    }
+  }
+  try {
+    return chess.move(clean);
+  } catch {
+    return null;
+  }
+}
+
+function splitCsvRow(line) {
+  const out = [];
+  let cur = '';
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '"') {
+      if (inQuotes && line[i + 1] === '"') {
+        cur += '"';
+        i += 1;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (ch === ',' && !inQuotes) {
+      out.push(cur);
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  out.push(cur);
+  return out.map((s) => s.trim());
+}
+
+function looksLikeCsvPuzzles(rawText, fileName = '') {
+  if (/\.csv$/i.test(fileName)) return true;
+  const firstLine = rawText
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map((l) => l.trim())
+    .find(Boolean);
+  if (!firstLine) return false;
+  if (/puzzleid\s*,\s*fen\s*,\s*moves/i.test(firstLine)) return true;
+  if (firstLine.startsWith('[')) return false;
+  const cols = splitCsvRow(firstLine);
+  return cols.length >= 3 && cols[1].split('/').length === 8;
+}
+
+function parseCsvPuzzles(rawText, setupFirstMove) {
+  const lines = rawText
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  const puzzles = [];
+  let invalid = 0;
+  let startRow = 0;
+
+  let colMap = { id: 0, fen: 1, moves: 2, rating: 3, themes: 7 };
+  if (lines.length > 0 && /fen/i.test(lines[0]) && /moves/i.test(lines[0])) {
+    const headers = splitCsvRow(lines[0]).map((h) => h.toLowerCase());
+    const idx = (name, fallback) => {
+      const found = headers.findIndex((h) => h === name);
+      return found !== -1 ? found : fallback;
+    };
+    colMap = {
+      id: idx('puzzleid', idx('id', -1)),
+      fen: idx('fen', 1),
+      moves: idx('moves', 2),
+      rating: idx('rating', -1),
+      themes: idx('themes', -1),
+    };
+    startRow = 1;
+  }
+
+  for (let i = startRow; i < lines.length; i++) {
+    const cols = splitCsvRow(lines[i]);
+    const fen = cols[colMap.fen];
+    const movesStr = cols[colMap.moves];
+    if (!fen || !movesStr) {
+      invalid += 1;
+      continue;
+    }
+
+    let chess;
+    try {
+      chess = new Chess(fen);
+    } catch {
+      invalid += 1;
+      continue;
+    }
+
+    const tokens = movesStr.split(/\s+/).filter(Boolean);
+    const sanMoves = [];
+    let valid = true;
+    let playerColor = null;
+
+    for (let mIdx = 0; mIdx < tokens.length; mIdx++) {
+      if (setupFirstMove && mIdx === 1) {
+        playerColor = chess.turn() === 'w' ? 'white' : 'black';
+      } else if (!setupFirstMove && mIdx === 0) {
+        playerColor = chess.turn() === 'w' ? 'white' : 'black';
+      }
+
+      const moved = applyFlexibleMove(chess, tokens[mIdx]);
+      if (!moved) {
+        valid = false;
+        break;
+      }
+      sanMoves.push(moved.san);
+    }
+
+    const minMoves = setupFirstMove ? 2 : 1;
+    if (!valid || sanMoves.length < minMoves || !playerColor) {
+      invalid += 1;
+      continue;
+    }
+
+    const externalId = colMap.id >= 0 && cols[colMap.id] ? cols[colMap.id] : null;
+    const ratingRaw = colMap.rating >= 0 ? Number(cols[colMap.rating]) : NaN;
+    const themes = colMap.themes >= 0 ? cols[colMap.themes] || '' : '';
+
+    puzzles.push({
+      externalId,
+      name: externalId ? `Puzzle ${externalId}` : `Puzzle #${puzzles.length + 1}`,
+      startFen: fen,
+      moves: sanMoves,
+      nags: sanMoves.map(() => []),
+      playerColor,
+      setupFirstMove: Boolean(setupFirstMove),
+      rating: Number.isFinite(ratingRaw) && ratingRaw > 0 ? Math.round(ratingRaw) : null,
+      themes,
+    });
+  }
+
+  return { puzzles, invalid };
+}
+
+function splitPgnEntries(rawText) {
+  const normalized = rawText.replace(/\r\n?/g, '\n');
+  const lines = normalized.split('\n');
+  const entries = [];
+  let current = [];
+  let hasMovetext = false;
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    const isHeader = /^\[[A-Za-z0-9_]+\s+".*"\]$/.test(trimmed);
+    if (isHeader && hasMovetext) {
+      entries.push(current.join('\n').trim());
+      current = [line];
+      hasMovetext = false;
+      continue;
+    }
+    if (trimmed && !isHeader) {
+      hasMovetext = true;
+    }
+    if (trimmed || current.length > 0) {
+      current.push(line);
+    }
+  }
+  if (current.join('\n').trim()) {
+    entries.push(current.join('\n').trim());
+  }
+  return entries;
+}
+
+function parsePgnPuzzles(rawText, setupFirstMove) {
+  const entries = splitPgnEntries(rawText);
+  const puzzles = [];
+  let invalid = 0;
+
+  for (const entry of entries) {
+    const headers = {};
+    const headerRegex = /^\[([A-Za-z0-9_]+)\s+"((?:\\.|[^"\\])*)"\]$/gm;
+    let match;
+    while ((match = headerRegex.exec(entry)) !== null) {
+      headers[match[1]] = match[2].replace(/\\"/g, '"');
+    }
+
+    let startFen;
+    try {
+      startFen = headers.FEN ? new Chess(headers.FEN).fen() : new Chess().fen();
+    } catch {
+      invalid += 1;
+      continue;
+    }
+
+    let movetext = entry
+      .replace(/\[[^\]]*\]/g, ' ')
+      .replace(/\{[^}]*\}/g, ' ')
+      .replace(/;[^\r\n]*/g, ' ');
+
+    let prev;
+    do {
+      prev = movetext;
+      movetext = movetext.replace(/\([^()]*\)/g, ' ');
+    } while (movetext !== prev);
+
+    const tokens = movetext.trim().split(/\s+/).filter(Boolean);
+    const chess = new Chess(startFen);
+    const sanMoves = [];
+    const nagsByPly = [];
+    let valid = true;
+    let playerColor = null;
+
+    for (const tok of tokens) {
+      if (/^(1-0|0-1|1\/2-1\/2|\*)$/.test(tok)) continue;
+      if (/^\d+\.+$/.test(tok) || /^\.{2,}$/.test(tok)) continue;
+
+      if (/^\$\d+$/.test(tok)) {
+        addNagToSlot(nagsByPly, sanMoves.length - 1, tok);
+        continue;
+      }
+
+      let sanTok = tok;
+      let trailingGlyph = null;
+      const glyphMatch = tok.match(/^(.+?)([!?]{1,2})$/);
+      if (glyphMatch) {
+        sanTok = glyphMatch[1];
+        trailingGlyph = glyphMatch[2];
+      }
+
+      if (setupFirstMove && sanMoves.length === 1) {
+        playerColor = chess.turn() === 'w' ? 'white' : 'black';
+      } else if (!setupFirstMove && sanMoves.length === 0) {
+        playerColor = chess.turn() === 'w' ? 'white' : 'black';
+      }
+
+      const moved = applyFlexibleMove(chess, sanTok);
+      if (!moved) {
+        valid = false;
+        break;
+      }
+      const newIdx = sanMoves.length;
+      sanMoves.push(moved.san);
+      if (trailingGlyph) {
+        addNagToSlot(nagsByPly, newIdx, trailingGlyph);
+      }
+    }
+
+    const minMoves = setupFirstMove ? 2 : 1;
+    if (!valid || sanMoves.length < minMoves || !playerColor) {
+      invalid += 1;
+      continue;
+    }
+
+    let externalId = headers.PuzzleId || headers.LichessId || null;
+    if (!externalId && headers.Site) {
+      const siteMatch = headers.Site.match(/lichess\.org\/training\/([A-Za-z0-9]+)/i);
+      if (siteMatch) externalId = siteMatch[1];
+    }
+
+    const eventName = headers.Event && headers.Event !== '?' ? headers.Event : null;
+    const vsName =
+      headers.White && headers.Black && headers.White !== '?' && headers.Black !== '?'
+        ? `${headers.White} vs ${headers.Black}`
+        : null;
+    const name = eventName || vsName || (externalId ? `Puzzle ${externalId}` : `Puzzle #${puzzles.length + 1}`);
+
+    const ratingRaw = Number(headers.Rating || headers.PuzzleRating);
+    const nags = Array.from({ length: sanMoves.length }, (_, idx) =>
+      (nagsByPly[idx] || []).map((n) => n.code)
+    );
+
+    puzzles.push({
+      externalId,
+      name,
+      startFen,
+      moves: sanMoves,
+      nags,
+      playerColor,
+      setupFirstMove: Boolean(setupFirstMove),
+      rating: Number.isFinite(ratingRaw) && ratingRaw > 0 ? Math.round(ratingRaw) : null,
+      themes: headers.Themes || '',
+    });
+  }
+
+  return { puzzles, invalid };
+}
+
+function parseUploadedPuzzles(rawText, fileName, setupFirstMove) {
+  if (looksLikeCsvPuzzles(rawText, fileName)) {
+    return parseCsvPuzzles(rawText, setupFirstMove);
+  }
+  return parsePgnPuzzles(rawText, setupFirstMove);
+}
+
+/* ============================================================================
+   APP STATE & SESSION SNAPSHOTS (SHARED BOARD FOR OPENINGS & PUZZLES)
+   ============================================================================ */
+function createEmptySnapshot() {
+  return {
+    chess: new Chess(),
+    moveIndex: 0,
+    selectedSquare: null,
+    legalTargets: [],
+    lastMove: null,
+    errorSquare: null,
+    hintSquare: null,
+    madeMistake: false,
+    lineCompleted: false,
+    arrows: [],
+    highlights: new Map(),
+  };
+}
 
 const state = {
   activeView: 'all',
+  trainerMode: 'opening', // 'opening' | 'puzzle'
   cramMode: false,
   scopedCourseId: null,
   scopedCourseName: null,
@@ -23,7 +720,22 @@ const state = {
   allLines: [],
   soundEnabled: true,
 
-  // Active line session state
+  // Puzzles data & session state
+  puzzlePacks: [],
+  allPuzzles: [],
+  scopedPuzzlePackId: null,
+  currentPuzzle: null,
+  puzzleBackendAvailable: true,
+  puzzleTimerAccumMs: 0,
+  puzzleTimerStartedAt: null,
+  puzzleTimerRunning: false,
+  puzzleTimerInterval: null,
+
+  // Saved inactive snapshot for switching between Openings & Puzzles
+  openingSnapshot: createEmptySnapshot(),
+  puzzleSnapshot: createEmptySnapshot(),
+
+  // Active board session state (mirrored to whichever mode is currently active)
   chess: new Chess(),
   currentLine: null,
   moveIndex: 0,
@@ -36,22 +748,178 @@ const state = {
   movesRememberedBeforeMistake: 0,
   lineCompleted: false,
 
-  // Converging branches & visual board choices
+  // Converging branches & visual board choices (opening mode only)
   convergingBranches: [],
-  convergenceMoves: [], // [{ from, to, san, branch }]
+  convergenceMoves: [],
   opponentTimer: null,
 
   // Piece drag-and-drop state
   drag: null,
 
   // User right-click annotations (arrows & highlighted squares)
-  arrows: [], // [{ from, to, color }]
-  highlights: new Map(), // sq -> color
-  arrowDrag: null, // { startSq, currentSq, modifiers }
+  arrows: [],
+  highlights: new Map(),
+  arrowDrag: null,
 
   // Board resize drag state
   resizeDrag: null,
 };
+
+function getActiveItem() {
+  return state.trainerMode === 'puzzle' ? state.currentPuzzle : state.currentLine;
+}
+
+function getActivePlayerColor() {
+  if (state.trainerMode === 'puzzle') {
+    return state.currentPuzzle ? state.currentPuzzle.playerColor : null;
+  }
+  return state.currentLine ? state.currentLine.courseColor : null;
+}
+
+function captureSnapshot() {
+  return {
+    chess: state.chess,
+    moveIndex: state.moveIndex,
+    selectedSquare: state.selectedSquare,
+    legalTargets: [...state.legalTargets],
+    lastMove: state.lastMove ? { ...state.lastMove } : null,
+    errorSquare: state.errorSquare,
+    hintSquare: state.hintSquare,
+    madeMistake: state.madeMistake,
+    lineCompleted: state.lineCompleted,
+    arrows: [...state.arrows],
+    highlights: new Map(state.highlights),
+  };
+}
+
+function restoreSnapshot(snap) {
+  state.chess = snap.chess;
+  state.moveIndex = snap.moveIndex;
+  state.selectedSquare = snap.selectedSquare;
+  state.legalTargets = [...snap.legalTargets];
+  state.lastMove = snap.lastMove ? { ...snap.lastMove } : null;
+  state.errorSquare = snap.errorSquare;
+  state.hintSquare = snap.hintSquare;
+  state.madeMistake = snap.madeMistake;
+  state.lineCompleted = snap.lineCompleted;
+  state.arrows = [...snap.arrows];
+  state.highlights = new Map(snap.highlights);
+  state.drag = null;
+  state.arrowDrag = null;
+  hideDragGhost();
+}
+
+function ensureTrainerMode(targetMode) {
+  if (state.trainerMode === targetMode) return;
+
+  if (state.opponentTimer) {
+    clearTimeout(state.opponentTimer);
+    state.opponentTimer = null;
+  }
+
+  // Save outgoing session
+  if (state.trainerMode === 'opening') {
+    state.openingSnapshot = captureSnapshot();
+  } else {
+    pausePuzzleTimer();
+    state.puzzleSnapshot = captureSnapshot();
+  }
+
+  // Swap mode & restore incoming session
+  state.trainerMode = targetMode;
+  if (targetMode === 'opening') {
+    restoreSnapshot(state.openingSnapshot);
+  } else {
+    restoreSnapshot(state.puzzleSnapshot);
+  }
+
+  // Move shared #trainerWorkspace DOM node to the active view's mount host
+  const workspace = document.getElementById('trainerWorkspace');
+  const mount = document.getElementById(
+    targetMode === 'puzzle' ? 'puzzleWorkspaceMount' : 'openingWorkspaceMount'
+  );
+  if (workspace && mount && workspace.parentElement !== mount) {
+    mount.appendChild(workspace);
+  }
+
+  syncPanelChromeForMode();
+}
+
+function syncPanelChromeForMode() {
+  const isPuzzle = state.trainerMode === 'puzzle';
+  document.getElementById('renameCurrentLineBtn').classList.toggle('hidden', isPuzzle);
+  document.getElementById('retryLineBtn').classList.toggle('hidden', isPuzzle);
+  document.getElementById('skipPuzzleBtn').classList.toggle('hidden', !isPuzzle || state.lineCompleted);
+  document.getElementById('movesBoxHeader').textContent = isPuzzle ? 'Puzzle Solution' : 'Line Progression';
+  document.getElementById('nextLineBtn').textContent = isPuzzle ? 'Next Puzzle →' : 'Next Line →';
+
+  document.getElementById('miniStat1Label').textContent = isPuzzle ? 'Completion %' : 'Line Pass Rate';
+  document.getElementById('miniStat2Label').textContent = isPuzzle ? 'Avg Time' : 'Avg Remembered';
+  document.getElementById('miniStat3Label').textContent = isPuzzle ? 'Timer' : 'SRS Interval';
+
+  document.getElementById('boardTips').textContent = isPuzzle
+    ? 'One-shot puzzle (shown once) • Drag or click pieces to solve • Timer pauses when you switch tabs'
+    : 'Drag or click pieces to move • Right-click square to highlight • Right-drag to draw arrows (Shift/Ctrl/Alt for colors) • Drag bottom-right corner to resize';
+
+  const evalBar = document.getElementById('evalBar');
+  evalBar.classList.toggle('spoiler-hidden', isPuzzle && !state.lineCompleted);
+  const activeColor = getActivePlayerColor();
+  evalBar.classList.toggle('flipped', activeColor === 'black');
+}
+
+/* ============================================================================
+   PUZZLE TIMER CONTROLS
+   ============================================================================ */
+function getPuzzleElapsedMs() {
+  if (state.puzzleTimerRunning && state.puzzleTimerStartedAt !== null) {
+    return state.puzzleTimerAccumMs + (Date.now() - state.puzzleTimerStartedAt);
+  }
+  return state.puzzleTimerAccumMs;
+}
+
+function updatePuzzleTimerDisplay() {
+  if (state.trainerMode !== 'puzzle') return;
+  document.getElementById('lineInterval').textContent = formatDuration(getPuzzleElapsedMs());
+}
+
+function startPuzzleTimer() {
+  if (!state.currentPuzzle || state.lineCompleted || state.puzzleTimerRunning) return;
+  state.puzzleTimerStartedAt = Date.now();
+  state.puzzleTimerRunning = true;
+  updatePuzzleTimerDisplay();
+  if (!state.puzzleTimerInterval) {
+    state.puzzleTimerInterval = setInterval(updatePuzzleTimerDisplay, 100);
+  }
+}
+
+function pausePuzzleTimer() {
+  if (state.puzzleTimerRunning && state.puzzleTimerStartedAt !== null) {
+    state.puzzleTimerAccumMs += Date.now() - state.puzzleTimerStartedAt;
+    state.puzzleTimerStartedAt = null;
+    state.puzzleTimerRunning = false;
+  }
+  if (state.puzzleTimerInterval) {
+    clearInterval(state.puzzleTimerInterval);
+    state.puzzleTimerInterval = null;
+  }
+  updatePuzzleTimerDisplay();
+}
+
+function resetPuzzleTimer() {
+  pausePuzzleTimer();
+  state.puzzleTimerAccumMs = 0;
+  state.puzzleTimerStartedAt = null;
+  updatePuzzleTimerDisplay();
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (state.trainerMode !== 'puzzle' || !state.currentPuzzle || state.lineCompleted) return;
+  if (document.hidden) {
+    pausePuzzleTimer();
+  } else if (state.activeView === 'puzzles' && isPlayerTurn()) {
+    startPuzzleTimer();
+  }
+});
 
 /* ============================================================================
    1. REALISTIC WOODEN CHESS SOUND SYNTHESIZER (WEB AUDIO API)
@@ -203,7 +1071,15 @@ function applyBoardSize(sizePx, persist = false) {
 
 function initBoardSize() {
   try {
-    const saved = Number(localStorage.getItem(BOARD_SIZE_STORAGE_KEY));
+    let saved = Number(localStorage.getItem(BOARD_SIZE_STORAGE_KEY));
+    if (!saved || Number.isNaN(saved)) {
+      const legacy = Number(localStorage.getItem(LEGACY_BOARD_SIZE_STORAGE_KEY));
+      if (legacy && !Number.isNaN(legacy)) {
+        saved = legacy;
+        localStorage.setItem(BOARD_SIZE_STORAGE_KEY, String(legacy));
+        localStorage.removeItem(LEGACY_BOARD_SIZE_STORAGE_KEY);
+      }
+    }
     if (saved && !Number.isNaN(saved)) {
       applyBoardSize(saved, false);
       return;
@@ -229,8 +1105,13 @@ async function api(url, options = {}) {
     headers: { 'Content-Type': 'application/json' },
     ...options,
   });
-  const data = await res.json();
-  if (!res.ok) throw new Error(data.error || 'Request failed');
+  let data = {};
+  try {
+    data = await res.json();
+  } catch {
+    data = {};
+  }
+  if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
   return data;
 }
 
@@ -242,7 +1123,7 @@ async function refreshData(reloadQueue = false) {
   ]);
 
   state.courses = courses;
-  state.allLines = lines;
+  state.allLines = lines.map(normalizeLine);
 
   document.getElementById('statDueLines').textContent = stats.dueLines;
   document.getElementById('statPassRate').textContent = `${stats.passRate}%`;
@@ -257,13 +1138,392 @@ async function refreshData(reloadQueue = false) {
   renderLinesTable();
   populateCourseFilter();
 
-  if (reloadQueue) {
+  if (reloadQueue && state.trainerMode === 'opening') {
     buildQueueAndStart();
+  }
+
+  await refreshPuzzles();
+}
+
+async function refreshPuzzles() {
+  const noticeEl = document.getElementById('puzzleBackendNotice');
+  try {
+    const data = await api('/api/puzzles');
+    state.puzzleBackendAvailable = true;
+    state.puzzlePacks = Array.isArray(data.packs) ? data.packs : [];
+    state.allPuzzles = Array.isArray(data.puzzles) ? data.puzzles.map(normalizePuzzle) : [];
+    noticeEl.classList.add('hidden');
+  } catch (err) {
+    state.puzzleBackendAvailable = false;
+    state.puzzlePacks = [];
+    state.allPuzzles = [];
+    noticeEl.textContent = `Puzzle endpoints not reachable (${err.message}). Add the /api/puzzles routes to server.js to enable uploads.`;
+    noticeEl.classList.remove('hidden');
+  }
+
+  populatePuzzlePackFilter();
+  updatePuzzleStatsUI();
+  renderPuzzlePacks();
+  syncPuzzleReadyCard();
+}
+
+/* ============================================================================
+   4. PUZZLE STATS, QUEUE & FLOW (STRICTLY ONE-SHOT)
+   ============================================================================ */
+function computePuzzleStats(puzzles) {
+  const total = puzzles.length;
+  let unseen = 0;
+  let seen = 0;
+  let solved = 0;
+  let skipped = 0;
+  let passed = 0;
+  let timeSum = 0;
+  let timeCount = 0;
+
+  for (const p of puzzles) {
+    if (p.seen) seen += 1;
+    else unseen += 1;
+
+    if (p.status === 'solved') {
+      solved += 1;
+      if (p.passed) passed += 1;
+      if (typeof p.timeMs === 'number' && Number.isFinite(p.timeMs) && p.timeMs >= 0) {
+        timeSum += p.timeMs;
+        timeCount += 1;
+      }
+    } else if (p.status === 'skipped') {
+      skipped += 1;
+    }
+  }
+
+  const abandoned = Math.max(0, seen - solved - skipped);
+  const completionRate = total > 0 ? Math.round((solved / total) * 100) : 0;
+  const accuracyRate = solved > 0 ? Math.round((passed / solved) * 100) : 0;
+  const avgTimeMs = timeCount > 0 ? timeSum / timeCount : null;
+
+  return {
+    total,
+    unseen,
+    seen,
+    solved,
+    skipped,
+    abandoned,
+    passed,
+    completionRate,
+    accuracyRate,
+    avgTimeMs,
+  };
+}
+
+function getScopedPuzzles() {
+  if (state.scopedPuzzlePackId) {
+    return state.allPuzzles.filter((p) => String(p.packId) === String(state.scopedPuzzlePackId));
+  }
+  return state.allPuzzles;
+}
+
+function getUnseenScopedPuzzles() {
+  return getScopedPuzzles().filter((p) => !p.seen);
+}
+
+function updatePuzzleStatsUI() {
+  const globalStats = computePuzzleStats(state.allPuzzles);
+  const scopedStats = computePuzzleStats(getScopedPuzzles());
+
+  document.getElementById('navPuzzlesBadge').textContent = globalStats.unseen;
+  document.getElementById('statPuzzleCompletion').textContent = `${globalStats.completionRate}%`;
+  document.getElementById('statPuzzleCompletionSub').textContent = `${globalStats.solved} / ${globalStats.total} solved`;
+  document.getElementById('statPuzzleAvgTime').textContent = formatDuration(globalStats.avgTimeMs);
+
+  document.getElementById('puzzleCompletionValue').textContent = `${scopedStats.completionRate}%`;
+  document.getElementById('puzzleCompletionSub').textContent = `${scopedStats.solved} / ${scopedStats.total} solved`;
+  document.getElementById('puzzleAvgTimeValue').textContent = formatDuration(scopedStats.avgTimeMs);
+  document.getElementById('puzzleAvgTimeSub').textContent =
+    scopedStats.solved > 0 ? `Across ${scopedStats.solved} completed` : 'No solved puzzles yet';
+  document.getElementById('puzzleRemainingValue').textContent = String(scopedStats.unseen);
+  document.getElementById('puzzleRemainingSub').textContent =
+    `${scopedStats.skipped} skipped • ${scopedStats.abandoned} shown & unfinished`;
+  document.getElementById('puzzleAccuracyValue').textContent = `${scopedStats.accuracyRate}%`;
+  document.getElementById('puzzleAccuracySub').textContent = `${scopedStats.passed} solved without mistakes`;
+
+  if (state.trainerMode === 'puzzle' && state.currentPuzzle) {
+    document.getElementById('linePassRate').textContent = `${globalStats.completionRate}%`;
+    document.getElementById('lineAvgMoves').textContent = formatDuration(globalStats.avgTimeMs);
+    document.getElementById('queueCounter').textContent = `${scopedStats.unseen} unseen left`;
+  }
+}
+
+function populatePuzzlePackFilter() {
+  const select = document.getElementById('puzzlePackFilterSelect');
+  const currentVal = state.scopedPuzzlePackId ? String(state.scopedPuzzlePackId) : '';
+  select.innerHTML = '<option value="">All Puzzle Packs</option>';
+  for (const pack of state.puzzlePacks) {
+    const opt = document.createElement('option');
+    opt.value = String(pack.id);
+    opt.textContent = pack.name;
+    select.appendChild(opt);
+  }
+  const stillExists = currentVal && state.puzzlePacks.some((p) => String(p.id) === currentVal);
+  if (stillExists) {
+    select.value = currentVal;
+  } else {
+    state.scopedPuzzlePackId = null;
+    select.value = '';
+  }
+}
+
+function renderPuzzlePacks() {
+  const grid = document.getElementById('puzzlePacksGrid');
+  grid.innerHTML = '';
+
+  if (state.puzzlePacks.length === 0) {
+    grid.innerHTML = `<div class="empty-card"><p>No puzzle packs uploaded yet. Click <strong>+ Upload Puzzles</strong> to import a PGN or CSV pack.</p></div>`;
+    return;
+  }
+
+  for (const pack of state.puzzlePacks) {
+    const packPuzzles = state.allPuzzles.filter((p) => String(p.packId) === String(pack.id));
+    const stats = computePuzzleStats(packPuzzles);
+
+    const card = document.createElement('div');
+    card.className = 'course-card';
+    card.innerHTML = `
+      <div class="course-card-top">
+        <div>
+          <h3>${escapeHtml(pack.name)}</h3>
+          <span class="muted">${stats.total} puzzles • ${stats.unseen} unseen</span>
+        </div>
+        <span class="due-pill ${stats.unseen > 0 ? 'due' : 'scheduled'}">
+          ${stats.unseen > 0 ? `${stats.unseen} left` : 'Complete'}
+        </span>
+      </div>
+      <div class="course-metrics">
+        <div>
+          <span class="mini-label">Completion %</span>
+          <strong>${stats.completionRate}%</strong>
+          <span class="muted">(${stats.solved}/${stats.total})</span>
+        </div>
+        <div>
+          <span class="mini-label">Avg Time</span>
+          <strong>${formatDuration(stats.avgTimeMs)}</strong>
+        </div>
+      </div>
+      <div class="course-card-actions">
+        <button class="btn btn-primary btn-sm start-pack-btn" ${stats.unseen === 0 ? 'disabled' : ''}>
+          ${stats.unseen > 0 ? 'Solve Next' : 'All Shown'}
+        </button>
+        <button class="btn btn-danger btn-sm delete-pack-btn">Delete</button>
+      </div>
+    `;
+
+    card.querySelector('.start-pack-btn').onclick = () => {
+      state.scopedPuzzlePackId = pack.id;
+      document.getElementById('puzzlePackFilterSelect').value = String(pack.id);
+      updatePuzzleStatsUI();
+      startNextUnseenPuzzle();
+    };
+
+    card.querySelector('.delete-pack-btn').onclick = async () => {
+      if (!confirm(`Delete puzzle pack "${pack.name}" and all ${stats.total} puzzles?`)) return;
+      try {
+        await api(`/api/puzzle-packs/${pack.id}`, { method: 'DELETE' });
+        if (String(state.scopedPuzzlePackId) === String(pack.id)) {
+          state.scopedPuzzlePackId = null;
+        }
+        if (state.currentPuzzle && String(state.currentPuzzle.packId) === String(pack.id)) {
+          resetPuzzleTimer();
+          state.currentPuzzle = null;
+        }
+        await refreshPuzzles();
+      } catch (err) {
+        alert(err.message);
+      }
+    };
+
+    grid.appendChild(card);
+  }
+}
+
+function syncPuzzleReadyCard() {
+  const readyCard = document.getElementById('puzzleReadyCard');
+  const workspace = document.getElementById('trainerWorkspace');
+  const startBtn = document.getElementById('startNextPuzzleBtn');
+  const iconEl = document.getElementById('puzzleReadyIcon');
+  const titleEl = document.getElementById('puzzleReadyTitle');
+  const subEl = document.getElementById('puzzleReadySubtitle');
+
+  if (state.activeView !== 'puzzles') return;
+
+  if (state.currentPuzzle) {
+    readyCard.classList.add('hidden');
+    workspace.classList.remove('hidden');
+    return;
+  }
+
+  workspace.classList.add('hidden');
+  readyCard.classList.remove('hidden');
+
+  const scopedStats = computePuzzleStats(getScopedPuzzles());
+  if (scopedStats.total === 0) {
+    iconEl.textContent = '🧩';
+    titleEl.textContent = 'No puzzles uploaded yet';
+    subEl.textContent = 'Upload a PGN or Lichess CSV file to start solving one-shot tactical puzzles.';
+    startBtn.classList.add('hidden');
+  } else if (scopedStats.unseen === 0) {
+    iconEl.textContent = '✅';
+    titleEl.textContent = 'Every puzzle has been shown';
+    subEl.textContent = `Completion: ${scopedStats.completionRate}% (${scopedStats.solved}/${scopedStats.total} solved) • Avg time: ${formatDuration(scopedStats.avgTimeMs)}. Upload more puzzles to continue.`;
+    startBtn.classList.add('hidden');
+  } else {
+    iconEl.textContent = '🧩';
+    titleEl.textContent = `${scopedStats.unseen} unseen puzzle${scopedStats.unseen === 1 ? '' : 's'} ready`;
+    subEl.textContent = 'Each puzzle is shown strictly once. Click below when you are ready — the timer starts on your turn.';
+    startBtn.classList.remove('hidden');
+  }
+}
+
+async function startNextUnseenPuzzle() {
+  const unseen = getUnseenScopedPuzzles();
+  if (unseen.length === 0) {
+    resetPuzzleTimer();
+    state.currentPuzzle = null;
+    syncPuzzleReadyCard();
+    return;
+  }
+
+  const nextPuzzle = unseen[0];
+  ensureTrainerMode('puzzle');
+  await loadPuzzleIntoBoard(nextPuzzle);
+}
+
+async function loadPuzzleIntoBoard(puzzle) {
+  if (state.opponentTimer) {
+    clearTimeout(state.opponentTimer);
+    state.opponentTimer = null;
+  }
+
+  resetPuzzleTimer();
+  state.currentPuzzle = puzzle;
+  state.chess = new Chess(puzzle.startFen);
+  state.moveIndex = 0;
+  state.selectedSquare = null;
+  state.legalTargets = [];
+  state.lastMove = null;
+  state.errorSquare = null;
+  state.hintSquare = null;
+  state.madeMistake = false;
+  state.lineCompleted = false;
+  state.drag = null;
+  state.convergingBranches = [];
+  state.convergenceMoves = [];
+  clearAnnotations();
+  hideDragGhost();
+
+  // Immediately mark as seen locally and on backend so it can never be shown again
+  puzzle.seen = true;
+  if (!puzzle.shownAt) puzzle.shownAt = new Date().toISOString();
+  api(`/api/puzzles/${puzzle.id}/shown`, { method: 'POST' }).catch((err) => {
+    console.error('Failed to mark puzzle as shown:', err);
+  });
+
+  document.getElementById('puzzleReadyCard').classList.add('hidden');
+  document.getElementById('trainerWorkspace').classList.remove('hidden');
+  document.getElementById('nextLineBtn').classList.add('hidden');
+
+  updatePanelLineHeader();
+  updatePuzzleStatsUI();
+  renderPuzzlePacks();
+  syncPanelChromeForMode();
+  renderBoard();
+  renderMovePills();
+
+  if (isPlayerTurn()) {
+    setStatus(
+      `Find the best move for ${puzzle.playerColor === 'white' ? 'White' : 'Black'}!`,
+      'neutral'
+    );
+    startPuzzleTimer();
+  } else {
+    maybeAutoPlayOpponent();
+  }
+}
+
+async function completeCurrentPuzzle(status) {
+  if (!state.currentPuzzle || state.lineCompleted) return;
+  if (state.opponentTimer) {
+    clearTimeout(state.opponentTimer);
+    state.opponentTimer = null;
+  }
+
+  pausePuzzleTimer();
+  const elapsedMs = getPuzzleElapsedMs();
+  const timeToSave = status === 'solved' ? Math.round(elapsedMs) : null;
+  const passed = status === 'solved' && !state.madeMistake;
+
+  state.lineCompleted = true;
+  const puzzle = state.currentPuzzle;
+  puzzle.seen = true;
+  puzzle.status = status;
+  puzzle.passed = passed;
+  puzzle.timeMs = timeToSave;
+  puzzle.completedAt = new Date().toISOString();
+
+  document.getElementById('skipPuzzleBtn').classList.add('hidden');
+  document.getElementById('evalBar').classList.remove('spoiler-hidden');
+
+  if (status === 'solved') {
+    playChessSound('success');
+    const note = passed ? 'Clean solve!' : 'Solved (with mistakes/hint).';
+    setStatus(`${note} Completed in ${formatDuration(timeToSave)}.`, passed ? 'success' : 'warning');
+  } else {
+    setStatus('Puzzle skipped — full solution revealed below. It will not show again.', 'error');
+  }
+
+  renderMovePills();
+  updateEvalBar(state.chess.fen());
+  updatePuzzleStatsUI();
+  renderPuzzlePacks();
+
+  const unseenAfter = getUnseenScopedPuzzles().length;
+  const nextBtn = document.getElementById('nextLineBtn');
+  if (unseenAfter > 0) {
+    nextBtn.textContent = `Next Puzzle (${unseenAfter} left) →`;
+    nextBtn.classList.remove('hidden');
+  } else {
+    nextBtn.textContent = 'Finish Set';
+    nextBtn.classList.remove('hidden');
+  }
+
+  try {
+    await api(`/api/puzzles/${puzzle.id}/complete`, {
+      method: 'POST',
+      body: JSON.stringify({
+        status,
+        passed,
+        timeMs: timeToSave,
+      }),
+    });
+  } catch (err) {
+    console.error('Failed to save puzzle completion:', err);
+  }
+}
+
+async function deletePuzzleById(puzzle, fromTrainer = false) {
+  if (!confirm(`Delete puzzle "${puzzle.name}"?`)) return;
+  try {
+    await api(`/api/puzzles/${puzzle.id}`, { method: 'DELETE' });
+    if (fromTrainer && state.currentPuzzle && state.currentPuzzle.id === puzzle.id) {
+      resetPuzzleTimer();
+      state.currentPuzzle = null;
+    }
+    await refreshPuzzles();
+  } catch (err) {
+    alert(err.message);
   }
 }
 
 /* ============================================================================
-   4. CONVERGING LINES, TRANSPOSITIONS & VISUAL CHOICE ARROWS
+   5. CONVERGING LINES, TRANSPOSITIONS & VISUAL CHOICE ARROWS (OPENINGS ONLY)
    ============================================================================ */
 function normalizeFen(fen) {
   return String(fen).split(' ').slice(0, 4).join(' ');
@@ -328,7 +1588,7 @@ function pickBranchNeedingMostWork(branches) {
 }
 
 function findConvergingBranches() {
-  if (!state.currentLine || state.lineCompleted) return [];
+  if (state.trainerMode !== 'opening' || !state.currentLine || state.lineCompleted) return [];
   const currentNorm = normalizeFen(state.chess.fen());
   const pool = getScopedLinePool();
   const branches = [];
@@ -366,6 +1626,11 @@ function findConvergingBranches() {
 }
 
 function computeConvergenceMoves() {
+  if (state.trainerMode !== 'opening') {
+    state.convergenceMoves = [];
+    return [];
+  }
+
   const branches = findConvergingBranches();
   state.convergingBranches = branches;
 
@@ -392,12 +1657,17 @@ function computeConvergenceMoves() {
   }
 
   const distinctMoves = Array.from(moveMap.values());
-  // Only show multi-choice arrows/highlights when there are 2+ different moves to choose from
   state.convergenceMoves = distinctMoves.length > 1 ? distinctMoves : [];
   return state.convergenceMoves;
 }
 
-function formatMoveLabelAtPly(san, plyIndex) {
+function formatMoveLabelAtPly(san, plyIndex, startFen = null) {
+  if (startFen) {
+    const { isBlack, moveNum } = getStartMoveMeta(startFen);
+    const totalHalfMoves = (isBlack ? 1 : 0) + plyIndex;
+    const actualMoveNum = moveNum + Math.floor(totalHalfMoves / 2);
+    return totalHalfMoves % 2 === 0 ? `${actualMoveNum}. ${san}` : `${actualMoveNum}... ${san}`;
+  }
   const moveNum = Math.floor(plyIndex / 2) + 1;
   return plyIndex % 2 === 0 ? `${moveNum}. ${san}` : `${moveNum}... ${san}`;
 }
@@ -426,6 +1696,22 @@ function switchActiveLineToBranch(branch) {
 }
 
 function updatePanelLineHeader() {
+  if (state.trainerMode === 'puzzle') {
+    const puzzle = state.currentPuzzle;
+    if (!puzzle) return;
+
+    const colorTag = document.getElementById('lineColorTag');
+    colorTag.textContent = puzzle.playerColor;
+    colorTag.className = `color-tag ${puzzle.playerColor}`;
+
+    const ratingSuffix = puzzle.rating ? ` • ${puzzle.rating}` : '';
+    document.getElementById('lineCourseTag').textContent = `${puzzle.packName}${ratingSuffix}`;
+    document.getElementById('lineTitle').innerHTML = renderTextWithNagHtml(puzzle.name);
+    updatePuzzleStatsUI();
+    updatePuzzleTimerDisplay();
+    return;
+  }
+
   const line = state.currentLine;
   if (!line) return;
 
@@ -435,7 +1721,7 @@ function updatePanelLineHeader() {
 
   document.getElementById('lineCourseTag').textContent = line.courseName;
   document.getElementById('queueCounter').textContent = `${state.queueIndex + 1} / ${state.queue.length}`;
-  document.getElementById('lineTitle').textContent = line.name;
+  document.getElementById('lineTitle').innerHTML = renderTextWithNagHtml(line.name);
   document.getElementById('linePassRate').textContent = `${line.passRate}%`;
   document.getElementById('lineAvgMoves').textContent = `${line.avgMovesRemembered.toFixed(1)} / ${line.playerMoveCount}`;
   document.getElementById('lineInterval').textContent =
@@ -443,7 +1729,7 @@ function updatePanelLineHeader() {
 }
 
 /* ============================================================================
-   5. TRAINER QUEUE & TURN PROGRESSION
+   6. OPENING TRAINER QUEUE & TURN PROGRESSION
    ============================================================================ */
 function buildQueueAndStart() {
   if (state.opponentTimer) {
@@ -486,6 +1772,7 @@ function buildQueueAndStart() {
   if (state.queue.length === 0) {
     document.getElementById('trainerWorkspace').classList.add('hidden');
     document.getElementById('trainerEmptyState').classList.remove('hidden');
+    state.currentLine = null;
     if (state.allLines.length === 0) {
       document.getElementById('emptyTitle').textContent = 'No opening lines uploaded yet';
       document.getElementById('emptySubtitle').textContent =
@@ -526,10 +1813,10 @@ function loadLineIntoBoard(line) {
   clearAnnotations();
   hideDragGhost();
 
+  syncPanelChromeForMode();
   updatePanelLineHeader();
 
   document.getElementById('nextLineBtn').classList.add('hidden');
-  document.getElementById('evalBar').classList.toggle('flipped', line.courseColor === 'black');
 
   const choices = computeConvergenceMoves();
   renderBoard();
@@ -548,77 +1835,128 @@ function loadLineIntoBoard(line) {
 }
 
 function isPlayerTurn() {
-  if (!state.currentLine) return false;
+  const color = getActivePlayerColor();
+  if (!color) return false;
   const turn = state.chess.turn();
-  return (
-    (state.currentLine.courseColor === 'white' && turn === 'w') ||
-    (state.currentLine.courseColor === 'black' && turn === 'b')
-  );
+  return (color === 'white' && turn === 'w') || (color === 'black' && turn === 'b');
 }
 
-function executeOpponentMoveForCurrentLine(switchedLine = false) {
-  if (!state.currentLine || state.lineCompleted) return;
-  const expectedSan = state.currentLine.moves[state.moveIndex];
-  const playedPly = state.moveIndex;
-  const move = state.chess.move(expectedSan);
-  if (move) {
-    state.lastMove = { from: move.from, to: move.to };
-    state.moveIndex += 1;
-    playChessSound(determineMoveSound(move));
+function executeOpponentMoveForCurrentItem(switchedLine = false) {
+  const item = getActiveItem();
+  if (!item || state.lineCompleted) return;
 
-    const choices = computeConvergenceMoves();
+  const expectedSan = item.moves[state.moveIndex];
+  const playedPly = state.moveIndex;
+  let move = null;
+  try {
+    move = state.chess.move(expectedSan);
+  } catch {
+    move = null;
+  }
+  if (!move) return;
+
+  state.lastMove = { from: move.from, to: move.to };
+  state.moveIndex += 1;
+  playChessSound(determineMoveSound(move));
+
+  if (state.trainerMode === 'puzzle') {
     renderBoard();
     renderMovePills();
-    updateEvalBar(state.chess.fen());
 
-    if (state.moveIndex >= state.currentLine.moves.length) {
-      completeCurrentLine();
-    } else if (choices.length > 1) {
-      setStatus(`Your turn — ${choices.length} choices available (highlighted in green)`, 'neutral');
-    } else if (switchedLine) {
-      const moveLabel = formatMoveLabelAtPly(move.san, playedPly);
-      const statNote =
-        state.currentLine.attempts > 0
-          ? `${state.currentLine.passRate}% pass rate`
-          : 'unpracticed';
-      setStatus(`Your turn — opponent played ${moveLabel} (needs work: ${statNote})`, 'neutral');
-    } else {
-      setStatus('Your turn — play the repertoire move', 'neutral');
+    if (state.moveIndex >= item.moves.length) {
+      completeCurrentPuzzle('solved');
+      return;
     }
-  }
-}
 
-function maybeAutoPlayOpponent() {
-  if (!state.currentLine || state.lineCompleted) return;
-  if (state.moveIndex >= state.currentLine.moves.length) {
-    state.convergenceMoves = [];
-    renderAnnotations();
+    const playedNags = getMoveNags(item, playedPly);
+    const mistakeNag = getPrimaryMistakeNag(playedNags);
+    const moveLabel = formatMoveLabelAtPly(move.san, playedPly, item.startFen);
+
+    if (mistakeNag) {
+      setStatus(
+        `Opponent played ${moveLabel}${mistakeNag.symbol} (${mistakeNag.label} ${mistakeNag.code}) — find the refutation!`,
+        'warning'
+      );
+    } else {
+      setStatus(`Opponent played ${moveLabel} — find the best move!`, 'neutral');
+    }
+
+    if (state.activeView === 'puzzles' && !document.hidden) {
+      startPuzzleTimer();
+    }
+    return;
+  }
+
+  const choices = computeConvergenceMoves();
+  renderBoard();
+  renderMovePills();
+  updateEvalBar(state.chess.fen());
+
+  if (state.moveIndex >= item.moves.length) {
     completeCurrentLine();
     return;
   }
 
-  if (!isPlayerTurn()) {
-    const branches = findConvergingBranches();
-    const bestBranch = pickBranchNeedingMostWork(branches);
-    const switchedLine = Boolean(bestBranch && bestBranch.line.id !== state.currentLine.id);
+  const playedNags = getMoveNags(item, playedPly);
+  const mistakeNag = getPrimaryMistakeNag(playedNags);
+  const moveLabel = formatMoveLabelAtPly(move.san, playedPly);
 
-    if (bestBranch) {
-      switchActiveLineToBranch(bestBranch);
-    }
+  if (mistakeNag) {
+    const choiceSuffix = choices.length > 1 ? ` • ${choices.length} choices in green` : '';
+    setStatus(
+      `Your turn — opponent played ${moveLabel}${mistakeNag.symbol} (${mistakeNag.label} ${mistakeNag.code})${choiceSuffix}`,
+      'warning'
+    );
+  } else if (choices.length > 1) {
+    setStatus(`Your turn — ${choices.length} choices available (highlighted in green)`, 'neutral');
+  } else if (switchedLine) {
+    const statNote =
+      item.attempts > 0 ? `${item.passRate}% pass rate` : 'unpracticed';
+    setStatus(`Your turn — opponent played ${moveLabel} (needs work: ${statNote})`, 'neutral');
+  } else {
+    setStatus('Your turn — play the repertoire move', 'neutral');
+  }
+}
 
+function maybeAutoPlayOpponent() {
+  const item = getActiveItem();
+  if (!item || state.lineCompleted) return;
+
+  if (state.moveIndex >= item.moves.length) {
     state.convergenceMoves = [];
     renderAnnotations();
-    setStatus('Opponent playing...', 'neutral');
+    if (state.trainerMode === 'puzzle') {
+      completeCurrentPuzzle('solved');
+    } else {
+      completeCurrentLine();
+    }
+    return;
+  }
 
+  if (!isPlayerTurn()) {
+    let switchedLine = false;
+    if (state.trainerMode === 'opening') {
+      const branches = findConvergingBranches();
+      const bestBranch = pickBranchNeedingMostWork(branches);
+      switchedLine = Boolean(bestBranch && bestBranch.line.id !== state.currentLine.id);
+      if (bestBranch) {
+        switchActiveLineToBranch(bestBranch);
+      }
+      state.convergenceMoves = [];
+      renderAnnotations();
+    }
+
+    setStatus('Opponent playing...', 'neutral');
+    const delay = state.trainerMode === 'puzzle' ? 350 : 280;
     state.opponentTimer = setTimeout(() => {
       state.opponentTimer = null;
-      executeOpponentMoveForCurrentLine(switchedLine);
-    }, 280);
+      executeOpponentMoveForCurrentItem(switchedLine);
+    }, delay);
   }
 }
 
 /* ============================================================================
-   6. MOVE VALIDATION & EXECUTION
+   7. MOVE VALIDATION & EXECUTION
    ============================================================================ */
 function attemptPlayerMove(from, to) {
   const movingPiece = state.chess.get(from);
@@ -636,13 +1974,64 @@ function attemptPlayerMove(from, to) {
 }
 
 function executePlayerMove(from, to, promotion) {
-  const branchesAtCurrentPos = findConvergingBranches();
-  const expectedSan = state.currentLine.moves[state.moveIndex];
+  const item = getActiveItem();
+  if (!item) return;
 
-  const attempt = state.chess.move({ from, to, promotion });
+  const expectedSan = item.moves[state.moveIndex];
+  const branchesAtCurrentPos = state.trainerMode === 'opening' ? findConvergingBranches() : [];
+
+  let attempt;
+  try {
+    attempt = state.chess.move({ from, to, promotion });
+  } catch {
+    return;
+  }
   if (!attempt) return;
 
-  // Find all converging lines that play this move, and pick the one needing most work
+  if (state.trainerMode === 'puzzle') {
+    if (attempt.san === expectedSan) {
+      state.selectedSquare = null;
+      state.legalTargets = [];
+      state.errorSquare = null;
+      state.hintSquare = null;
+      state.lastMove = { from: attempt.from, to: attempt.to };
+      state.moveIndex += 1;
+
+      playChessSound(determineMoveSound(attempt));
+      renderBoard();
+      renderMovePills();
+
+      if (state.moveIndex >= item.moves.length) {
+        completeCurrentPuzzle('solved');
+      } else {
+        setStatus('Correct! Opponent responding...', 'success');
+        maybeAutoPlayOpponent();
+      }
+    } else {
+      state.chess.undo();
+      state.madeMistake = true;
+      state.selectedSquare = null;
+      state.legalTargets = [];
+      state.errorSquare = to;
+
+      playChessSound('error');
+      setStatus(`Not the best move (${attempt.san}) — keep looking or use Hint`, 'error');
+      renderBoard();
+
+      const boardEl = document.getElementById('chessboard');
+      boardEl.classList.remove('shake');
+      void boardEl.offsetWidth;
+      boardEl.classList.add('shake');
+
+      setTimeout(() => {
+        state.errorSquare = null;
+        renderBoard();
+      }, 650);
+    }
+    return;
+  }
+
+  // Opening Trainer move validation
   const matchingBranches = branchesAtCurrentPos.filter((b) => b.nextSan === attempt.san);
   let matchedBranch = null;
 
@@ -764,7 +2153,7 @@ async function completeCurrentLine() {
 }
 
 /* ============================================================================
-   7. COORDINATE HELPERS, DRAG-AND-DROP, AND CHESS.COM ARROWS / HIGHLIGHTS
+   8. COORDINATE HELPERS, DRAG-AND-DROP, AND CHESS.COM ARROWS / HIGHLIGHTS
    ============================================================================ */
 function getSquareFromPoint(clientX, clientY) {
   const boardEl = document.getElementById('chessboard');
@@ -781,7 +2170,7 @@ function getSquareFromPoint(clientX, clientY) {
   const col = Math.min(7, Math.max(0, Math.floor(((clientX - rect.left) / rect.width) * 8)));
   const row = Math.min(7, Math.max(0, Math.floor(((clientY - rect.top) / rect.height) * 8)));
 
-  const flipped = state.currentLine && state.currentLine.courseColor === 'black';
+  const flipped = getActivePlayerColor() === 'black';
   const fileIdx = flipped ? 7 - col : col;
   const rankIdx = flipped ? 7 - row : row;
   return `${FILES[fileIdx]}${RANKS[rankIdx]}`;
@@ -803,7 +2192,7 @@ function clearAnnotations() {
 }
 
 function squareToViewBoxCoords(sq) {
-  const flipped = state.currentLine && state.currentLine.courseColor === 'black';
+  const flipped = getActivePlayerColor() === 'black';
   const fileIdx = FILES.indexOf(sq[0]);
   const rankIdx = RANKS.indexOf(sq[1]);
   const col = flipped ? 7 - fileIdx : fileIdx;
@@ -916,8 +2305,13 @@ function renderAnnotations() {
 
   let markup = '';
 
-  // 1. Automatic green destination highlights for converging choices on player's turn
-  if (isPlayerTurn() && !state.lineCompleted && state.convergenceMoves.length > 1) {
+  const showConvergence =
+    state.trainerMode === 'opening' &&
+    isPlayerTurn() &&
+    !state.lineCompleted &&
+    state.convergenceMoves.length > 1;
+
+  if (showConvergence) {
     const highlightedTargets = new Set();
     for (const choice of state.convergenceMoves) {
       if (!highlightedTargets.has(choice.to)) {
@@ -928,7 +2322,6 @@ function renderAnnotations() {
     }
   }
 
-  // 2. User right-click square highlights
   for (const [sq, color] of state.highlights.entries()) {
     const { col, row } = squareToViewBoxCoords(sq);
     markup += `<rect x="${col * 100}" y="${row * 100}" width="100" height="100" fill="${color}" />`;
@@ -940,14 +2333,12 @@ function renderAnnotations() {
     markup += `<rect x="${col * 100}" y="${row * 100}" width="100" height="100" fill="${previewColor}" opacity="0.75" />`;
   }
 
-  // 3. Automatic green arrows for converging choices on player's turn
-  if (isPlayerTurn() && !state.lineCompleted && state.convergenceMoves.length > 1) {
+  if (showConvergence) {
     for (const choice of state.convergenceMoves) {
       markup += renderArrowSvgElement(choice.from, choice.to, CONVERGENCE_ARROW_COLOR, false);
     }
   }
 
-  // 4. User right-drag arrows
   for (const arrow of state.arrows) {
     markup += renderArrowSvgElement(arrow.from, arrow.to, arrow.color, false);
   }
@@ -997,15 +2388,20 @@ function hideDragGhost() {
 }
 
 /* ============================================================================
-   8. BOARD & UI RENDERING
+   9. BOARD & UI RENDERING
    ============================================================================ */
 function renderBoard() {
   const boardEl = document.getElementById('chessboard');
   boardEl.innerHTML = '';
 
-  const flipped = state.currentLine && state.currentLine.courseColor === 'black';
+  const flipped = getActivePlayerColor() === 'black';
   const ranks = flipped ? [...RANKS].reverse() : RANKS;
   const files = flipped ? [...FILES].reverse() : FILES;
+
+  const activeItem = getActiveItem();
+  const lastMoveNags =
+    state.lastMove && state.moveIndex > 0 ? getMoveNags(activeItem, state.moveIndex - 1) : [];
+  const lastMoveBadge = getPrimaryNag(lastMoveNags);
 
   ranks.forEach((rank, rIdx) => {
     files.forEach((file, fIdx) => {
@@ -1048,6 +2444,14 @@ function renderBoard() {
         sqDiv.insertAdjacentHTML('beforeend', PIECE_SVGS[key]);
       }
 
+      if (lastMoveBadge && state.lastMove && state.lastMove.to === sq) {
+        const badge = document.createElement('span');
+        badge.className = `square-nag nag-${lastMoveBadge.category}`;
+        badge.textContent = lastMoveBadge.symbol;
+        badge.title = `${lastMoveBadge.label} (${lastMoveBadge.code})`;
+        sqDiv.appendChild(badge);
+      }
+
       if (state.legalTargets.includes(sq)) {
         const marker = document.createElement('div');
         marker.className = piece ? 'legal-ring' : 'legal-dot';
@@ -1064,14 +2468,41 @@ function renderBoard() {
 function renderMovePills() {
   const container = document.getElementById('movePills');
   container.innerHTML = '';
-  if (!state.currentLine) return;
+  const item = getActiveItem();
+  if (!item) return;
 
-  state.currentLine.moves.forEach((san, idx) => {
+  const isPuzzleSkipped =
+    state.trainerMode === 'puzzle' && item.status === 'skipped' && state.lineCompleted;
+  const startFen = state.trainerMode === 'puzzle' ? item.startFen : null;
+  const meta = startFen ? getStartMoveMeta(startFen) : { isBlack: false, moveNum: 1 };
+
+  item.moves.forEach((san, idx) => {
     const pill = document.createElement('span');
-    const prefix = idx % 2 === 0 ? `${Math.floor(idx / 2) + 1}. ` : '';
-    if (idx < state.moveIndex) {
-      pill.className = 'move-pill';
-      pill.textContent = `${prefix}${san}`;
+    const totalHalfMoves = (meta.isBlack ? 1 : 0) + idx;
+    const actualMoveNum = meta.moveNum + Math.floor(totalHalfMoves / 2);
+    let prefix = '';
+    if (totalHalfMoves % 2 === 0) {
+      prefix = `${actualMoveNum}. `;
+    } else if (idx === 0) {
+      prefix = `${actualMoveNum}... `;
+    }
+
+    if (idx < state.moveIndex || isPuzzleSkipped) {
+      const nags = getMoveNags(item, idx);
+      const primary = getPrimaryNag(nags);
+      pill.className = primary ? `move-pill nag-pill-${primary.category}` : 'move-pill';
+      if (isPuzzleSkipped && idx >= state.moveIndex) {
+        pill.classList.add('revealed-move');
+      }
+      pill.appendChild(document.createTextNode(`${prefix}${san}`));
+
+      for (const nag of nags) {
+        const nagSpan = document.createElement('span');
+        nagSpan.className = `move-nag nag-${nag.category}`;
+        nagSpan.textContent = nag.symbol;
+        nagSpan.title = `${nag.label} (${nag.code})`;
+        pill.appendChild(nagSpan);
+      }
     } else {
       pill.className = 'move-pill hidden-move';
       pill.textContent = `${prefix}?`;
@@ -1081,6 +2512,7 @@ function renderMovePills() {
 }
 
 async function updateEvalBar(fen) {
+  if (state.trainerMode === 'puzzle' && !state.lineCompleted) return;
   try {
     const { evalCp, mateIn } = await api(`/api/eval?fen=${encodeURIComponent(fen)}`);
     let whitePercent = 50;
@@ -1109,10 +2541,11 @@ function setStatus(text, tone) {
   banner.className = 'status-banner';
   if (tone === 'success') banner.classList.add('success');
   if (tone === 'error') banner.classList.add('error');
+  if (tone === 'warning') banner.classList.add('warning');
 }
 
 /* ============================================================================
-   9. COURSES & ALL LINES VIEWS (WITH RENAME & DELETE)
+   10. COURSES & ALL LINES VIEWS (WITH RENAME & DELETE)
    ============================================================================ */
 async function renameCourse(course) {
   const nextName = prompt('Rename opening / course:', course.name);
@@ -1129,7 +2562,7 @@ async function renameCourse(course) {
   await refreshData(false);
   if (state.currentLine && state.currentLine.courseId === course.id) {
     state.currentLine.courseName = nextName.trim();
-    updatePanelLineHeader();
+    if (state.trainerMode === 'opening') updatePanelLineHeader();
   }
 }
 
@@ -1145,7 +2578,7 @@ async function renameLine(line) {
   await refreshData(false);
   if (state.currentLine && state.currentLine.id === line.id) {
     state.currentLine.name = nextName.trim();
-    updatePanelLineHeader();
+    if (state.trainerMode === 'opening') updatePanelLineHeader();
   }
 }
 
@@ -1160,7 +2593,7 @@ async function deleteLineById(line, fromTrainer = false) {
 
   await refreshData(false);
 
-  if (fromTrainer) {
+  if (fromTrainer && state.trainerMode === 'opening') {
     state.queue = state.queue.filter((l) => l.id !== line.id);
     if (state.queueIndex >= state.queue.length) {
       state.queueIndex = 0;
@@ -1262,7 +2695,8 @@ function renderLinesTable() {
       (l) =>
         l.name.toLowerCase().includes(query) ||
         l.moves.join(' ').toLowerCase().includes(query) ||
-        l.courseName.toLowerCase().includes(query)
+        l.courseName.toLowerCase().includes(query) ||
+        getLineNagSearchText(l).includes(query)
     );
   }
 
@@ -1276,7 +2710,7 @@ function renderLinesTable() {
     const tr = document.createElement('tr');
     tr.innerHTML = `
       <td><span class="color-tag ${line.courseColor}">${line.courseColor}</span></td>
-      <td><strong>${escapeHtml(line.name)}</strong></td>
+      <td><strong>${renderTextWithNagHtml(line.name)}</strong>${renderLineMistakeSummaryHtml(line)}</td>
       <td>${escapeHtml(line.courseName)}</td>
       <td><strong>${line.passRate}%</strong> <span class="muted">(${line.passes}/${line.attempts})</span></td>
       <td><strong>${line.avgMovesRemembered.toFixed(1)}</strong> / ${line.playerMoveCount}</td>
@@ -1312,6 +2746,44 @@ function switchView(viewName) {
   document.querySelectorAll('.view-section').forEach((sec) => {
     sec.classList.toggle('active', sec.id === `view-${viewName}`);
   });
+
+  if (viewName === 'puzzles') {
+    ensureTrainerMode('puzzle');
+    syncPuzzleReadyCard();
+    if (state.currentPuzzle) {
+      updatePanelLineHeader();
+      renderBoard();
+      renderMovePills();
+      if (!state.lineCompleted && isPlayerTurn() && !document.hidden) {
+        startPuzzleTimer();
+      } else if (!state.lineCompleted && !isPlayerTurn()) {
+        maybeAutoPlayOpponent();
+      }
+    }
+  } else if (viewName === 'all') {
+    ensureTrainerMode('opening');
+    const workspace = document.getElementById('trainerWorkspace');
+    if (state.currentLine) {
+      document.getElementById('trainerEmptyState').classList.add('hidden');
+      workspace.classList.remove('hidden');
+      updatePanelLineHeader();
+      computeConvergenceMoves();
+      renderBoard();
+      renderMovePills();
+      updateEvalBar(state.chess.fen());
+      if (!state.lineCompleted && !isPlayerTurn()) {
+        maybeAutoPlayOpponent();
+      }
+    } else {
+      buildQueueAndStart();
+    }
+  } else {
+    pausePuzzleTimer();
+    if (state.opponentTimer) {
+      clearTimeout(state.opponentTimer);
+      state.opponentTimer = null;
+    }
+  }
 }
 
 function escapeHtml(str) {
@@ -1323,7 +2795,7 @@ function escapeHtml(str) {
 }
 
 /* ============================================================================
-   10. POINTER INTERACTIONS (DRAG PIECES, CLICK MOVE, RIGHT-CLICK ARROWS, RESIZE)
+   11. POINTER INTERACTIONS (DRAG PIECES, CLICK MOVE, RIGHT-CLICK ARROWS, RESIZE)
    ============================================================================ */
 const boardContainer = document.getElementById('boardContainer');
 const resizeHandle = document.getElementById('boardResizeHandle');
@@ -1369,19 +2841,21 @@ boardContainer.addEventListener('pointerdown', (e) => {
   if (e.button !== 0) return;
   clearAnnotations();
 
-  if (!state.currentLine || state.lineCompleted || !isPlayerTurn()) return;
+  if (!getActiveItem() || state.lineCompleted || !isPlayerTurn()) return;
 
   const sq = getSquareFromPoint(e.clientX, e.clientY);
   if (!sq) return;
 
-  // 1. If a piece is already selected and user clicked a valid target square -> move
   if (state.selectedSquare && state.legalTargets.includes(sq)) {
     attemptPlayerMove(state.selectedSquare, sq);
     return;
   }
 
-  // 2. If user clicks directly on a green convergence destination square
-  if (!state.selectedSquare && state.convergenceMoves.length > 1) {
+  if (
+    state.trainerMode === 'opening' &&
+    !state.selectedSquare &&
+    state.convergenceMoves.length > 1
+  ) {
     const matchingChoices = state.convergenceMoves.filter((c) => c.to === sq);
     if (matchingChoices.length === 1) {
       attemptPlayerMove(matchingChoices[0].from, matchingChoices[0].to);
@@ -1390,7 +2864,7 @@ boardContainer.addEventListener('pointerdown', (e) => {
   }
 
   const piece = state.chess.get(sq);
-  const myTurnColor = state.currentLine.courseColor === 'white' ? 'w' : 'b';
+  const myTurnColor = getActivePlayerColor() === 'white' ? 'w' : 'b';
 
   if (piece && piece.color === myTurnColor) {
     const wasAlreadySelected = state.selectedSquare === sq;
@@ -1514,15 +2988,11 @@ window.addEventListener('pointerup', (e) => {
 });
 
 /* ============================================================================
-   11. NAVIGATION & MODAL CONTROLS
+   12. NAVIGATION, PUZZLE CONTROLS & UPLOAD MODALS
    ============================================================================ */
 document.querySelectorAll('.nav-tab').forEach((btn) => {
   btn.addEventListener('click', () => {
-    const view = btn.dataset.view;
-    switchView(view);
-    if (view === 'all' && state.queue.length === 0) {
-      buildQueueAndStart();
-    }
+    switchView(btn.dataset.view);
   });
 });
 
@@ -1556,8 +3026,9 @@ document.getElementById('emptyCramBtn').addEventListener('click', () => {
 });
 
 document.getElementById('hintBtn').addEventListener('click', () => {
-  if (!state.currentLine || state.lineCompleted || !isPlayerTurn()) return;
-  const expectedSan = state.currentLine.moves[state.moveIndex];
+  const item = getActiveItem();
+  if (!item || state.lineCompleted || !isPlayerTurn()) return;
+  const expectedSan = item.moves[state.moveIndex];
   const legal = state.chess.moves({ verbose: true });
   const match = legal.find((m) => m.san === expectedSan);
   if (match) {
@@ -1569,18 +3040,42 @@ document.getElementById('hintBtn').addEventListener('click', () => {
 });
 
 document.getElementById('retryLineBtn').addEventListener('click', () => {
-  if (state.currentLine) loadLineIntoBoard(state.currentLine);
+  if (state.trainerMode === 'opening' && state.currentLine) {
+    loadLineIntoBoard(state.currentLine);
+  }
+});
+
+document.getElementById('skipPuzzleBtn').addEventListener('click', () => {
+  if (state.trainerMode === 'puzzle' && state.currentPuzzle && !state.lineCompleted) {
+    completeCurrentPuzzle('skipped');
+  }
 });
 
 document.getElementById('renameCurrentLineBtn').addEventListener('click', () => {
-  if (state.currentLine) renameLine(state.currentLine);
+  if (state.trainerMode === 'opening' && state.currentLine) renameLine(state.currentLine);
 });
 
 document.getElementById('deleteCurrentLineBtn').addEventListener('click', () => {
-  if (state.currentLine) deleteLineById(state.currentLine, true);
+  if (state.trainerMode === 'puzzle' && state.currentPuzzle) {
+    deletePuzzleById(state.currentPuzzle, true);
+  } else if (state.currentLine) {
+    deleteLineById(state.currentLine, true);
+  }
 });
 
 document.getElementById('nextLineBtn').addEventListener('click', () => {
+  if (state.trainerMode === 'puzzle') {
+    const unseen = getUnseenScopedPuzzles();
+    if (unseen.length > 0) {
+      startNextUnseenPuzzle();
+    } else {
+      resetPuzzleTimer();
+      state.currentPuzzle = null;
+      syncPuzzleReadyCard();
+    }
+    return;
+  }
+
   state.queueIndex += 1;
   if (state.queueIndex < state.queue.length) {
     loadLineIntoBoard(state.queue[state.queueIndex]);
@@ -1598,6 +3093,17 @@ document.getElementById('soundToggleBtn').addEventListener('click', (e) => {
 document.getElementById('courseFilterSelect').addEventListener('change', renderLinesTable);
 document.getElementById('lineSearchInput').addEventListener('input', renderLinesTable);
 
+document.getElementById('puzzlePackFilterSelect').addEventListener('change', (e) => {
+  state.scopedPuzzlePackId = e.target.value ? Number(e.target.value) : null;
+  updatePuzzleStatsUI();
+  syncPuzzleReadyCard();
+});
+
+document.getElementById('startNextPuzzleBtn').addEventListener('click', () => {
+  startNextUnseenPuzzle();
+});
+
+// Opening PGN Upload Modal
 const uploadModal = document.getElementById('uploadModal');
 const openModal = () => {
   document.getElementById('uploadError').classList.add('hidden');
@@ -1656,6 +3162,103 @@ document.getElementById('uploadForm').addEventListener('submit', async (e) => {
   }
 });
 
-// Initialize saved board dimensions & load lines
+// Puzzle Upload Modal
+const puzzleUploadModal = document.getElementById('puzzleUploadModal');
+let selectedPuzzleFileName = '';
+
+const openPuzzleModal = () => {
+  document.getElementById('puzzleUploadError').classList.add('hidden');
+  document.getElementById('puzzleUploadSummary').classList.add('hidden');
+  puzzleUploadModal.classList.remove('hidden');
+};
+const closePuzzleModal = () => puzzleUploadModal.classList.add('hidden');
+
+document.getElementById('openPuzzleUploadModalBtn').addEventListener('click', openPuzzleModal);
+document.getElementById('puzzleEmptyUploadBtn').addEventListener('click', openPuzzleModal);
+document.getElementById('closePuzzleUploadModalBtn').addEventListener('click', closePuzzleModal);
+document.getElementById('cancelPuzzleUploadBtn').addEventListener('click', closePuzzleModal);
+
+document.getElementById('puzzleFileInput').addEventListener('change', async (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+  selectedPuzzleFileName = file.name;
+  const text = await file.text();
+  document.getElementById('puzzleTextarea').value = text;
+
+  const nameInput = document.getElementById('puzzlePackNameInput');
+  if (!nameInput.value.trim()) {
+    nameInput.value = file.name.replace(/\.(pgn|csv|txt)$/i, '');
+  }
+
+  if (looksLikeCsvPuzzles(text, file.name)) {
+    document.getElementById('puzzleSetupFirstMoveCheckbox').checked = true;
+  }
+});
+
+document.getElementById('puzzleTextarea').addEventListener('input', (e) => {
+  if (looksLikeCsvPuzzles(e.target.value, selectedPuzzleFileName)) {
+    document.getElementById('puzzleSetupFirstMoveCheckbox').checked = true;
+  }
+});
+
+document.getElementById('puzzleUploadForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const errorEl = document.getElementById('puzzleUploadError');
+  const summaryEl = document.getElementById('puzzleUploadSummary');
+  const submitBtn = document.getElementById('submitPuzzleUploadBtn');
+
+  errorEl.classList.add('hidden');
+  summaryEl.classList.add('hidden');
+  submitBtn.disabled = true;
+  submitBtn.textContent = 'Parsing...';
+
+  try {
+    const packName = document.getElementById('puzzlePackNameInput').value.trim();
+    const rawText = document.getElementById('puzzleTextarea').value;
+    const setupFirstMove = document.getElementById('puzzleSetupFirstMoveCheckbox').checked;
+
+    const { puzzles, invalid } = parseUploadedPuzzles(rawText, selectedPuzzleFileName, setupFirstMove);
+    if (puzzles.length === 0) {
+      throw new Error(
+        `No valid puzzles found (${invalid} invalid). Verify your PGN/CSV format and the opponent setup move option.`
+      );
+    }
+
+    let insertedTotal = 0;
+    let duplicatesTotal = 0;
+
+    for (let i = 0; i < puzzles.length; i += PUZZLE_UPLOAD_CHUNK_SIZE) {
+      const chunk = puzzles.slice(i, i + PUZZLE_UPLOAD_CHUNK_SIZE);
+      submitBtn.textContent = `Uploading ${Math.min(i + chunk.length, puzzles.length)} / ${puzzles.length}...`;
+
+      const res = await api('/api/puzzles/upload', {
+        method: 'POST',
+        body: JSON.stringify({ packName, puzzles: chunk }),
+      });
+
+      insertedTotal += Number(res.inserted || 0);
+      duplicatesTotal += Number(res.duplicates || 0);
+    }
+
+    document.getElementById('puzzleUploadForm').reset();
+    selectedPuzzleFileName = '';
+    await refreshPuzzles();
+
+    summaryEl.textContent = `Imported ${insertedTotal} new puzzle${insertedTotal === 1 ? '' : 's'} (${duplicatesTotal} duplicate${duplicatesTotal === 1 ? '' : 's'} skipped, ${invalid} invalid).`;
+    summaryEl.classList.remove('hidden');
+
+    if (insertedTotal > 0) {
+      setTimeout(closePuzzleModal, 900);
+    }
+  } catch (err) {
+    errorEl.textContent = err.message;
+    errorEl.classList.remove('hidden');
+  } finally {
+    submitBtn.disabled = false;
+    submitBtn.textContent = 'Import Puzzles';
+  }
+});
+
+// Initialize saved board dimensions & load lines + puzzles
 initBoardSize();
 refreshData(true);
