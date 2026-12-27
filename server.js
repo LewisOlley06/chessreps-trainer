@@ -295,3 +295,196 @@ app.get('/api/eval', async (req, res) => {
 app.listen(PORT, () => {
   console.log(`ChessReps Trainer listening on port ${PORT}`);
 });
+
+// 1. Ensure Express accepts larger puzzle CSV/PGN batch uploads
+app.use(express.json({ limit: '25mb' }));
+
+// 2. Database schema for one-shot puzzles
+db.exec(`
+  CREATE TABLE IF NOT EXISTS puzzle_packs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  );
+
+  CREATE TABLE IF NOT EXISTS puzzles (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    pack_id INTEGER NOT NULL,
+    external_id TEXT,
+    signature TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    start_fen TEXT NOT NULL,
+    moves_json TEXT NOT NULL,
+    nags_json TEXT NOT NULL DEFAULT '[]',
+    player_color TEXT NOT NULL CHECK (player_color IN ('white', 'black')),
+    setup_first_move INTEGER NOT NULL DEFAULT 0,
+    rating INTEGER,
+    themes TEXT DEFAULT '',
+    seen INTEGER NOT NULL DEFAULT 0,
+    shown_at TEXT,
+    completed_at TEXT,
+    status TEXT NOT NULL DEFAULT 'unseen' CHECK (status IN ('unseen', 'solved', 'skipped')),
+    passed INTEGER NOT NULL DEFAULT 0,
+    time_ms INTEGER,
+    FOREIGN KEY (pack_id) REFERENCES puzzle_packs(id) ON DELETE CASCADE
+  );
+
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_puzzles_external_id
+    ON puzzles(external_id)
+    WHERE external_id IS NOT NULL AND external_id != '';
+`);
+
+function formatPuzzleRow(row) {
+  return {
+    id: row.id,
+    packId: row.pack_id,
+    packName: row.pack_name,
+    externalId: row.external_id,
+    name: row.name,
+    startFen: row.start_fen,
+    moves: JSON.parse(row.moves_json || '[]'),
+    nags: JSON.parse(row.nags_json || '[]'),
+    playerColor: row.player_color,
+    setupFirstMove: Boolean(row.setup_first_move),
+    rating: row.rating,
+    themes: row.themes || '',
+    seen: Boolean(row.seen),
+    shownAt: row.shown_at,
+    completedAt: row.completed_at,
+    status: row.status,
+    passed: Boolean(row.passed),
+    timeMs: row.time_ms,
+  };
+}
+
+// 3. List packs + all puzzles (client computes live global/pack Completion % & Avg Time)
+app.get('/api/puzzles', (req, res) => {
+  const packs = db
+    .prepare('SELECT id, name, created_at AS createdAt FROM puzzle_packs ORDER BY id DESC')
+    .all();
+
+  const rows = db
+    .prepare(`
+      SELECT p.*, pk.name AS pack_name
+      FROM puzzles p
+      JOIN puzzle_packs pk ON pk.id = p.pack_id
+      ORDER BY p.id ASC
+    `)
+    .all();
+
+  res.json({ packs, puzzles: rows.map(formatPuzzleRow) });
+});
+
+// 4. Batch upload puzzles with deduplication
+app.post('/api/puzzles/upload', (req, res) => {
+  const packName = String(req.body?.packName || '').trim();
+  const incoming = Array.isArray(req.body?.puzzles) ? req.body.puzzles : [];
+  if (!packName) return res.status(400).json({ error: 'Puzzle pack name is required.' });
+  if (incoming.length === 0) return res.status(400).json({ error: 'No puzzles provided.' });
+
+  let pack = db.prepare('SELECT id FROM puzzle_packs WHERE LOWER(name) = LOWER(?)').get(packName);
+  if (!pack) {
+    const info = db.prepare('INSERT INTO puzzle_packs (name) VALUES (?)').run(packName);
+    pack = { id: info.lastInsertRowid };
+  }
+
+  const insertStmt = db.prepare(`
+    INSERT OR IGNORE INTO puzzles (
+      pack_id, external_id, signature, name, start_fen, moves_json, nags_json,
+      player_color, setup_first_move, rating, themes
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+
+  let inserted = 0;
+  let duplicates = 0;
+
+  const insertTx = db.transaction((items) => {
+    for (const p of items) {
+      const startFen = String(p.startFen || '').trim();
+      const moves = Array.isArray(p.moves) ? p.moves.map(String) : [];
+      if (!startFen || moves.length === 0) continue;
+
+      const normFen = startFen.split(' ').slice(0, 4).join(' ');
+      const signature = `${normFen}|${moves.join(' ')}`;
+      const externalId = p.externalId ? String(p.externalId).trim() : null;
+      const color = p.playerColor === 'black' ? 'black' : 'white';
+
+      const result = insertStmt.run(
+        pack.id,
+        externalId,
+        signature,
+        String(p.name || 'Puzzle').trim(),
+        startFen,
+        JSON.stringify(moves),
+        JSON.stringify(Array.isArray(p.nags) ? p.nags : []),
+        color,
+        p.setupFirstMove ? 1 : 0,
+        Number.isFinite(Number(p.rating)) && Number(p.rating) > 0 ? Math.round(Number(p.rating)) : null,
+        String(p.themes || '')
+      );
+
+      if (result.changes > 0) inserted += 1;
+      else duplicates += 1;
+    }
+  });
+
+  insertTx(incoming);
+  res.json({ packId: pack.id, inserted, duplicates });
+});
+
+// 5. Mark puzzle as shown (prevents ever showing more than once, even if closed mid-solve)
+app.post('/api/puzzles/:id/shown', (req, res) => {
+  const id = Number(req.params.id);
+  db.prepare(`
+    UPDATE puzzles
+    SET seen = 1, shown_at = COALESCE(shown_at, CURRENT_TIMESTAMP)
+    WHERE id = ?
+  `).run(id);
+  res.json({ ok: true });
+});
+
+// 6. Save completion status & solve time (first completion wins)
+app.post('/api/puzzles/:id/complete', (req, res) => {
+  const id = Number(req.params.id);
+  const status = req.body?.status === 'skipped' ? 'skipped' : 'solved';
+  const passed = status === 'solved' && Boolean(req.body?.passed) ? 1 : 0;
+  const rawTime = req.body?.timeMs;
+  const timeMs =
+    status === 'solved' && Number.isFinite(Number(rawTime)) && Number(rawTime) >= 0
+      ? Math.round(Number(rawTime))
+      : null;
+
+  db.prepare(`
+    UPDATE puzzles
+    SET seen = 1,
+        shown_at = COALESCE(shown_at, CURRENT_TIMESTAMP),
+        completed_at = COALESCE(completed_at, CURRENT_TIMESTAMP),
+        status = ?,
+        passed = ?,
+        time_ms = ?
+    WHERE id = ? AND status = 'unseen'
+  `).run(status, passed, timeMs, id);
+
+  const row = db
+    .prepare(`
+      SELECT p.*, pk.name AS pack_name
+      FROM puzzles p
+      JOIN puzzle_packs pk ON pk.id = p.pack_id
+      WHERE p.id = ?
+    `)
+    .get(id);
+
+  if (!row) return res.status(404).json({ error: 'Puzzle not found.' });
+  res.json(formatPuzzleRow(row));
+});
+
+// 7. Delete single puzzle or whole pack
+app.delete('/api/puzzles/:id', (req, res) => {
+  db.prepare('DELETE FROM puzzles WHERE id = ?').run(Number(req.params.id));
+  res.json({ ok: true });
+});
+
+app.delete('/api/puzzle-packs/:id', (req, res) => {
+  db.prepare('DELETE FROM puzzle_packs WHERE id = ?').run(Number(req.params.id));
+  res.json({ ok: true });
+});
