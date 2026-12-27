@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ChessReps — Opening Trainer</title>
+  <title>ChesSRS — Opening &amp; Puzzle Trainer</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
@@ -13,7 +13,7 @@
       <div class="brand" id="brandHome">
         <div class="brand-icon">♞</div>
         <div>
-          <span class="brand-title">ChessReps</span>
+          <span class="brand-title">ChesSRS</span>
           <span class="brand-sub">Opening Repertoire SRS</span>
         </div>
       </div>
@@ -22,6 +22,10 @@
         <button class="nav-tab active" data-view="all">
           <span>ALL</span>
           <span class="badge" id="navDueBadge">0</span>
+        </button>
+        <button class="nav-tab" data-view="puzzles">
+          <span>Puzzles</span>
+          <span class="badge" id="navPuzzlesBadge">0</span>
         </button>
         <button class="nav-tab" data-view="courses">
           <span>Courses</span>
@@ -57,9 +61,18 @@
         <div class="stat-label">Total Lines / Courses</div>
         <div class="stat-value" id="statTotals">0 / 0</div>
       </div>
+      <div class="stat-card">
+        <div class="stat-label">Puzzle Completion</div>
+        <div class="stat-value accent-emerald" id="statPuzzleCompletion">0%</div>
+        <div class="stat-sub" id="statPuzzleCompletionSub">0 / 0 solved</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">Avg Puzzle Time</div>
+        <div class="stat-value accent-indigo" id="statPuzzleAvgTime">—</div>
+      </div>
     </section>
 
-    <!-- VIEW 1: ALL (Unified Spaced Repetition Trainer) -->
+    <!-- VIEW 1: ALL (Unified Spaced Repetition Opening Trainer) -->
     <main id="view-all" class="view-section active">
       <div class="trainer-toolbar">
         <div class="context-pill">
@@ -84,93 +97,158 @@
         </div>
       </div>
 
-      <!-- Active Board + Eval Bar + Line Info -->
-      <div id="trainerWorkspace" class="trainer-grid hidden">
-        <div class="board-stage" id="boardStage">
-          <!-- Vertical Stockfish Evaluation Bar -->
-          <div class="eval-bar-wrapper" title="Stockfish Evaluation">
-            <div class="eval-bar" id="evalBar">
-              <div class="eval-fill-white" id="evalFillWhite" style="height: 50%"></div>
-              <span class="eval-score top" id="evalScoreTop">0.0</span>
-              <span class="eval-score bottom" id="evalScoreBottom">0.0</span>
+      <!-- Mount host for shared interactive board workspace -->
+      <div id="openingWorkspaceMount">
+        <div id="trainerWorkspace" class="trainer-grid hidden">
+          <div class="board-stage" id="boardStage">
+            <!-- Vertical Stockfish Evaluation Bar -->
+            <div class="eval-bar-wrapper" title="Stockfish Evaluation">
+              <div class="eval-bar" id="evalBar">
+                <div class="eval-fill-white" id="evalFillWhite" style="height: 50%"></div>
+                <span class="eval-score top" id="evalScoreTop">0.0</span>
+                <span class="eval-score bottom" id="evalScoreBottom">0.0</span>
+              </div>
+            </div>
+
+            <!-- Interactive Chessboard + Annotations + Corner Resize Handle -->
+            <div class="board-container" id="boardContainer">
+              <div class="chessboard" id="chessboard"></div>
+              <svg
+                id="boardAnnotations"
+                class="board-annotations"
+                viewBox="0 0 800 800"
+                preserveAspectRatio="none"
+              ></svg>
+              <div id="promotionOverlay" class="promotion-overlay hidden"></div>
+              <div
+                id="boardResizeHandle"
+                class="board-resize-handle"
+                title="Drag to resize board"
+                aria-label="Resize board"
+              ></div>
             </div>
           </div>
 
-          <!-- Interactive Chessboard + Annotations + Corner Resize Handle -->
-          <div class="board-container" id="boardContainer">
-            <div class="chessboard" id="chessboard"></div>
-            <svg
-              id="boardAnnotations"
-              class="board-annotations"
-              viewBox="0 0 800 800"
-              preserveAspectRatio="none"
-            ></svg>
-            <div id="promotionOverlay" class="promotion-overlay hidden"></div>
-            <div
-              id="boardResizeHandle"
-              class="board-resize-handle"
-              title="Drag to resize board"
-              aria-label="Resize board"
-            ></div>
-          </div>
+          <!-- Right-hand Trainer Side Panel (shared by Openings & Puzzles) -->
+          <aside class="trainer-panel">
+            <div class="panel-header">
+              <span class="color-tag" id="lineColorTag">White</span>
+              <span class="course-tag" id="lineCourseTag">Course</span>
+              <span class="queue-counter" id="queueCounter">1 / 1</span>
+            </div>
+
+            <div class="line-title-row">
+              <h2 class="line-title" id="lineTitle">1. e4 e5</h2>
+              <button
+                class="btn btn-ghost btn-icon btn-sm"
+                id="renameCurrentLineBtn"
+                title="Rename opening line"
+              >
+                ✏️
+              </button>
+            </div>
+
+            <div class="line-mini-stats">
+              <div>
+                <span class="mini-label" id="miniStat1Label">Line Pass Rate</span>
+                <strong id="linePassRate">0%</strong>
+              </div>
+              <div>
+                <span class="mini-label" id="miniStat2Label">Avg Remembered</span>
+                <strong id="lineAvgMoves">0.0 / 0</strong>
+              </div>
+              <div>
+                <span class="mini-label" id="miniStat3Label">SRS Interval</span>
+                <strong id="lineInterval">New</strong>
+              </div>
+            </div>
+
+            <div class="status-banner" id="statusBanner">Your turn — play the repertoire move</div>
+
+            <div class="moves-box">
+              <div class="moves-box-header" id="movesBoxHeader">Line Progression</div>
+              <div class="move-pills" id="movePills"></div>
+            </div>
+
+            <div class="panel-controls">
+              <button class="btn btn-secondary" id="hintBtn">💡 Hint</button>
+              <button class="btn btn-secondary" id="retryLineBtn">↺ Restart Line</button>
+              <button class="btn btn-secondary hidden" id="skipPuzzleBtn">⏭ Skip / Reveal</button>
+              <button class="btn btn-danger" id="deleteCurrentLineBtn" title="Delete this item">🗑️ Delete</button>
+              <button class="btn btn-primary hidden" id="nextLineBtn">Next Line →</button>
+            </div>
+
+            <div class="board-tips" id="boardTips">
+              Drag or click pieces to move • Right-click square to highlight • Right-drag to draw arrows (Shift/Ctrl/Alt for colors) • Drag bottom-right corner to resize
+            </div>
+          </aside>
         </div>
-
-        <!-- Right-hand Trainer Side Panel -->
-        <aside class="trainer-panel">
-          <div class="panel-header">
-            <span class="color-tag" id="lineColorTag">White</span>
-            <span class="course-tag" id="lineCourseTag">Course</span>
-            <span class="queue-counter" id="queueCounter">1 / 1</span>
-          </div>
-
-          <div class="line-title-row">
-            <h2 class="line-title" id="lineTitle">1. e4 e5</h2>
-            <button
-              class="btn btn-ghost btn-icon btn-sm"
-              id="renameCurrentLineBtn"
-              title="Rename opening line"
-            >
-              ✏️
-            </button>
-          </div>
-
-          <div class="line-mini-stats">
-            <div>
-              <span class="mini-label">Line Pass Rate</span>
-              <strong id="linePassRate">0%</strong>
-            </div>
-            <div>
-              <span class="mini-label">Avg Remembered</span>
-              <strong id="lineAvgMoves">0.0 / 0</strong>
-            </div>
-            <div>
-              <span class="mini-label">SRS Interval</span>
-              <strong id="lineInterval">New</strong>
-            </div>
-          </div>
-
-          <div class="status-banner" id="statusBanner">Your turn — play the repertoire move</div>
-
-          <div class="moves-box">
-            <div class="moves-box-header">Line Progression</div>
-            <div class="move-pills" id="movePills"></div>
-          </div>
-
-          <div class="panel-controls">
-            <button class="btn btn-secondary" id="hintBtn">💡 Hint</button>
-            <button class="btn btn-secondary" id="retryLineBtn">↺ Restart Line</button>
-            <button class="btn btn-danger" id="deleteCurrentLineBtn" title="Delete this line">🗑️ Delete</button>
-            <button class="btn btn-primary hidden" id="nextLineBtn">Next Line →</button>
-          </div>
-
-          <div class="board-tips">
-            Drag or click pieces to move • Right-click square to highlight • Right-drag to draw arrows (Shift/Ctrl/Alt for colors) • Drag bottom-right corner to resize
-          </div>
-        </aside>
       </div>
     </main>
 
-    <!-- VIEW 2: COURSES (Each PGN upload = 1 Course) -->
+    <!-- VIEW 2: PUZZLES (One-shot uploaded puzzles) -->
+    <main id="view-puzzles" class="view-section">
+      <div class="section-header">
+        <div>
+          <h2>Tactical Puzzles</h2>
+          <p class="muted">Uploaded puzzles are strictly one-shot — each puzzle is shown only once.</p>
+        </div>
+        <div class="filters-bar">
+          <select id="puzzlePackFilterSelect" class="input-select">
+            <option value="">All Puzzle Packs</option>
+          </select>
+          <button class="btn btn-primary" id="openPuzzleUploadModalBtn">+ Upload Puzzles</button>
+        </div>
+      </div>
+
+      <div id="puzzleBackendNotice" class="error-banner hidden"></div>
+
+      <!-- Puzzle Metrics Summary -->
+      <section class="puzzle-stats-grid">
+        <div class="stat-card">
+          <div class="stat-label">Completion Rate</div>
+          <div class="stat-value accent-emerald" id="puzzleCompletionValue">0%</div>
+          <div class="stat-sub" id="puzzleCompletionSub">0 / 0 solved</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">Avg Time to Complete</div>
+          <div class="stat-value accent-indigo" id="puzzleAvgTimeValue">—</div>
+          <div class="stat-sub" id="puzzleAvgTimeSub">No solved puzzles yet</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">Remaining Unseen</div>
+          <div class="stat-value" id="puzzleRemainingValue">0</div>
+          <div class="stat-sub" id="puzzleRemainingSub">0 skipped • 0 unattempted</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">Clean Solve Rate</div>
+          <div class="stat-value" id="puzzleAccuracyValue">0%</div>
+          <div class="stat-sub" id="puzzleAccuracySub">0 solved without mistakes</div>
+        </div>
+      </section>
+
+      <!-- Ready / Empty State (prevents auto-burning an unseen puzzle on tab visit) -->
+      <div id="puzzleReadyCard" class="empty-card">
+        <div class="empty-icon" id="puzzleReadyIcon">🧩</div>
+        <h2 id="puzzleReadyTitle">No puzzles uploaded yet</h2>
+        <p id="puzzleReadySubtitle">Upload a PGN or Lichess CSV file to start solving one-shot tactical puzzles.</p>
+        <div class="empty-actions">
+          <button class="btn btn-primary hidden" id="startNextPuzzleBtn">▶ Start Next Puzzle</button>
+          <button class="btn btn-secondary" id="puzzleEmptyUploadBtn">+ Upload Puzzles</button>
+        </div>
+      </div>
+
+      <!-- Mount host for shared interactive board workspace in Puzzle Mode -->
+      <div id="puzzleWorkspaceMount"></div>
+
+      <!-- Uploaded Puzzle Packs -->
+      <div class="puzzle-packs-section">
+        <h3>Uploaded Puzzle Packs</h3>
+        <div id="puzzlePacksGrid" class="courses-grid"></div>
+      </div>
+    </main>
+
+    <!-- VIEW 3: COURSES (Each PGN upload = 1 Course) -->
     <main id="view-courses" class="view-section">
       <div class="section-header">
         <div>
@@ -182,7 +260,7 @@
       <div id="coursesGrid" class="courses-grid"></div>
     </main>
 
-    <!-- VIEW 3: ALL LINES (Table with individual stats) -->
+    <!-- VIEW 4: ALL LINES (Table with individual stats) -->
     <main id="view-lines" class="view-section">
       <div class="section-header">
         <div>
@@ -193,7 +271,7 @@
           <select id="courseFilterSelect" class="input-select">
             <option value="">All Courses</option>
           </select>
-          <input type="text" id="lineSearchInput" class="input-text" placeholder="Filter moves or name..." />
+          <input type="text" id="lineSearchInput" class="input-text" placeholder="Filter moves, name, or $2 / ?..." />
         </div>
       </div>
 
@@ -219,7 +297,7 @@
   <!-- Floating Dragged Piece Ghost -->
   <div id="dragGhost" class="drag-ghost hidden"></div>
 
-  <!-- Upload PGN Modal -->
+  <!-- Upload Opening PGN Modal -->
   <div id="uploadModal" class="modal-backdrop hidden">
     <div class="modal-card">
       <div class="modal-header">
@@ -259,12 +337,12 @@
         </div>
 
         <div class="form-group">
-          <label for="pgnTextarea">Or Paste PGN Text (each branch becomes a line)</label>
+          <label for="pgnTextarea">Or Paste PGN Text (supports $1–$6 move/mistake NAGs; each branch becomes a line)</label>
           <textarea
             id="pgnTextarea"
             rows="8"
             class="input-textarea"
-            placeholder="1. e4 e5 (1... c5 2. Nf3 d6 3. d4) 2. Nf3 Nc6 3. Bb5 *"
+            placeholder="1. e4 e5 (1... c5 2. Nf3 d6 3. d4 $6) 2. Nf3 Nc6 3. Bb5 *"
             required
           ></textarea>
         </div>
@@ -274,6 +352,60 @@
         <div class="modal-footer">
           <button type="button" class="btn btn-secondary" id="cancelUploadBtn">Cancel</button>
           <button type="submit" class="btn btn-primary" id="submitUploadBtn">Import Lines</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Upload Puzzles Modal -->
+  <div id="puzzleUploadModal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>Upload Tactical Puzzles</h3>
+        <button class="btn btn-ghost btn-icon" id="closePuzzleUploadModalBtn">✕</button>
+      </div>
+
+      <form id="puzzleUploadForm">
+        <div class="form-group">
+          <label for="puzzlePackNameInput">Puzzle Pack Name</label>
+          <input
+            type="text"
+            id="puzzlePackNameInput"
+            class="input-text full"
+            placeholder="e.g., Lichess Tactics 1600, Fork Drills..."
+            required
+          />
+        </div>
+
+        <div class="form-group">
+          <label for="puzzleFileInput">Choose `.pgn` or `.csv` File (optional)</label>
+          <input type="file" id="puzzleFileInput" accept=".pgn,.csv,.txt" class="file-input" />
+        </div>
+
+        <div class="form-group">
+          <label class="checkbox-row">
+            <input type="checkbox" id="puzzleSetupFirstMoveCheckbox" />
+            <span>First move is opponent's setup/blunder move (required for Lichess CSV)</span>
+          </label>
+        </div>
+
+        <div class="form-group">
+          <label for="puzzleTextarea">Or Paste PGN Puzzles (with `[FEN "..."]`) or Lichess CSV Rows</label>
+          <textarea
+            id="puzzleTextarea"
+            rows="8"
+            class="input-textarea"
+            placeholder='[Event "Puzzle 1"]&#10;[FEN "q3k1nr/1pp1nQpp/3p4/1P2p3/4P3/B1PP1b2/B5PP/5K2 b k - 0 17"]&#10;17... Kd7 18. Qe6+ Kd8&#10;&#10;or CSV: PuzzleId,FEN,Moves,Rating,Themes'
+            required
+          ></textarea>
+        </div>
+
+        <div id="puzzleUploadError" class="error-banner hidden"></div>
+        <div id="puzzleUploadSummary" class="success-banner hidden"></div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" id="cancelPuzzleUploadBtn">Cancel</button>
+          <button type="submit" class="btn btn-primary" id="submitPuzzleUploadBtn">Import Puzzles</button>
         </div>
       </form>
     </div>
