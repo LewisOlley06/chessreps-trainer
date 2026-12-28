@@ -11,7 +11,9 @@ const MAX_BOARD_SIZE = 860;
 
 const CONVERGENCE_HIGHLIGHT_COLOR = 'rgba(34, 197, 94, 0.56)';
 const CONVERGENCE_ARROW_COLOR = 'rgba(34, 197, 94, 0.86)';
-const PUZZLE_UPLOAD_CHUNK_SIZE = 500;
+const PUZZLE_UPLOAD_CHUNK_SIZE = 100;
+const MAX_PUZZLE_FILE_BYTES = 25 * 1024 * 1024;
+const TEXTAREA_PREVIEW_LIMIT = 500000;
 
 /* ============================================================================
    PGN NUMERIC ANNOTATION GLYPHS ($ NOTATIONS)
@@ -369,7 +371,7 @@ function renderLineMistakeSummaryHtml(line) {
 }
 
 /* ============================================================================
-   PUZZLE PARSING (PGN WITH [FEN] & LICHESS CSV)
+   PUZZLE PARSING (PGN WITH [FEN] & LICHESS / GENERIC CSV)
    ============================================================================ */
 function formatDuration(ms) {
   if (ms === null || ms === undefined || !Number.isFinite(ms) || ms < 0) return '—';
@@ -385,6 +387,14 @@ function getStartMoveMeta(fen) {
   const isBlack = parts[1] === 'b';
   const moveNum = Math.max(1, parseInt(parts[5], 10) || 1);
   return { isBlack, moveNum };
+}
+
+function normalizeFenFieldCount(fen) {
+  const clean = String(fen || '').replace(/^\uFEFF/, '').trim();
+  const parts = clean.split(/\s+/);
+  if (parts.length === 4) return `${clean} 0 1`;
+  if (parts.length === 5) return `${clean} 1`;
+  return clean;
 }
 
 function applyFlexibleMove(chess, token) {
@@ -409,7 +419,27 @@ function applyFlexibleMove(chess, token) {
   }
 }
 
-function splitCsvRow(line) {
+function detectCsvDelimiter(line) {
+  const counts = { ',': 0, ';': 0, '\t': 0 };
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '"') {
+      if (inQuotes && line[i + 1] === '"') {
+        i += 1;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (!inQuotes && ch in counts) {
+      counts[ch] += 1;
+    }
+  }
+  if (counts['\t'] > counts[','] && counts['\t'] >= counts[';']) return '\t';
+  if (counts[';'] > counts[','] && counts[';'] > counts['\t']) return ';';
+  return ',';
+}
+
+function splitCsvRow(line, delimiter = ',') {
   const out = [];
   let cur = '';
   let inQuotes = false;
@@ -422,7 +452,7 @@ function splitCsvRow(line) {
       } else {
         inQuotes = !inQuotes;
       }
-    } else if (ch === ',' && !inQuotes) {
+    } else if (ch === delimiter && !inQuotes) {
       out.push(cur);
       cur = '';
     } else {
@@ -434,33 +464,42 @@ function splitCsvRow(line) {
 }
 
 function looksLikeCsvPuzzles(rawText, fileName = '') {
-  if (/\.csv$/i.test(fileName)) return true;
-  const firstLine = rawText
+  const clean = String(rawText || '').replace(/^\uFEFF/, '');
+  const firstLine = clean
     .replace(/\r\n?/g, '\n')
     .split('\n')
     .map((l) => l.trim())
     .find(Boolean);
   if (!firstLine) return false;
-  if (/puzzleid\s*,\s*fen\s*,\s*moves/i.test(firstLine)) return true;
   if (firstLine.startsWith('[')) return false;
-  const cols = splitCsvRow(firstLine);
-  return cols.length >= 3 && cols[1].split('/').length === 8;
+  if (/\.csv$/i.test(fileName)) return true;
+
+  const delim = detectCsvDelimiter(firstLine);
+  const cols = splitCsvRow(firstLine, delim);
+  if (/fen/i.test(firstLine) && /moves/i.test(firstLine)) return true;
+  if (cols.length >= 2 && cols[0].split('/').length === 8) return true;
+  if (cols.length >= 3 && cols[1].split('/').length === 8) return true;
+  return false;
 }
 
 function parseCsvPuzzles(rawText, setupFirstMove) {
-  const lines = rawText
+  const lines = String(rawText || '')
+    .replace(/^\uFEFF/, '')
     .replace(/\r\n?/g, '\n')
     .split('\n')
     .map((l) => l.trim())
     .filter(Boolean);
 
+  if (lines.length === 0) return { puzzles: [], invalid: 0 };
+
+  const delimiter = detectCsvDelimiter(lines[0]);
   const puzzles = [];
   let invalid = 0;
   let startRow = 0;
 
   let colMap = { id: 0, fen: 1, moves: 2, rating: 3, themes: 7 };
-  if (lines.length > 0 && /fen/i.test(lines[0]) && /moves/i.test(lines[0])) {
-    const headers = splitCsvRow(lines[0]).map((h) => h.toLowerCase());
+  if (/fen/i.test(lines[0]) && /moves/i.test(lines[0])) {
+    const headers = splitCsvRow(lines[0], delimiter).map((h) => h.toLowerCase());
     const idx = (name, fallback) => {
       const found = headers.findIndex((h) => h === name);
       return found !== -1 ? found : fallback;
@@ -473,17 +512,23 @@ function parseCsvPuzzles(rawText, setupFirstMove) {
       themes: idx('themes', -1),
     };
     startRow = 1;
+  } else {
+    const sample = splitCsvRow(lines[0], delimiter);
+    if (sample.length >= 2 && sample[0].split('/').length === 8) {
+      colMap = { id: -1, fen: 0, moves: 1, rating: -1, themes: -1 };
+    }
   }
 
   for (let i = startRow; i < lines.length; i++) {
-    const cols = splitCsvRow(lines[i]);
-    const fen = cols[colMap.fen];
+    const cols = splitCsvRow(lines[i], delimiter);
+    const fenRaw = cols[colMap.fen];
     const movesStr = cols[colMap.moves];
-    if (!fen || !movesStr) {
+    if (!fenRaw || !movesStr) {
       invalid += 1;
       continue;
     }
 
+    const fen = normalizeFenFieldCount(fenRaw);
     let chess;
     try {
       chess = new Chess(fen);
@@ -491,6 +536,7 @@ function parseCsvPuzzles(rawText, setupFirstMove) {
       invalid += 1;
       continue;
     }
+    const startFen = chess.fen();
 
     const tokens = movesStr.split(/\s+/).filter(Boolean);
     const sanMoves = [];
@@ -498,13 +544,19 @@ function parseCsvPuzzles(rawText, setupFirstMove) {
     let playerColor = null;
 
     for (let mIdx = 0; mIdx < tokens.length; mIdx++) {
+      let tok = tokens[mIdx]
+        .replace(/[–−]/g, '-')
+        .replace(/[!?]{1,2}$/, '');
+      if (/^0-0-0([+#]?)$/.test(tok)) tok = `O-O-O${tok.slice(5)}`;
+      else if (/^0-0([+#]?)$/.test(tok)) tok = `O-O${tok.slice(3)}`;
+
       if (setupFirstMove && mIdx === 1) {
         playerColor = chess.turn() === 'w' ? 'white' : 'black';
       } else if (!setupFirstMove && mIdx === 0) {
         playerColor = chess.turn() === 'w' ? 'white' : 'black';
       }
 
-      const moved = applyFlexibleMove(chess, tokens[mIdx]);
+      const moved = applyFlexibleMove(chess, tok);
       if (!moved) {
         valid = false;
         break;
@@ -525,7 +577,7 @@ function parseCsvPuzzles(rawText, setupFirstMove) {
     puzzles.push({
       externalId,
       name: externalId ? `Puzzle ${externalId}` : `Puzzle #${puzzles.length + 1}`,
-      startFen: fen,
+      startFen,
       moves: sanMoves,
       nags: sanMoves.map(() => []),
       playerColor,
@@ -539,7 +591,7 @@ function parseCsvPuzzles(rawText, setupFirstMove) {
 }
 
 function splitPgnEntries(rawText) {
-  const normalized = rawText.replace(/\r\n?/g, '\n');
+  const normalized = String(rawText || '').replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
   const lines = normalized.split('\n');
   const entries = [];
   let current = [];
@@ -574,22 +626,24 @@ function parsePgnPuzzles(rawText, setupFirstMove) {
 
   for (const entry of entries) {
     const headers = {};
-    const headerRegex = /^\[([A-Za-z0-9_]+)\s+"((?:\\.|[^"\\])*)"\]$/gm;
+    const headerRegex = /^\[([A-Za-z0-9_]+)\s+"((?:\\.|[^"\\])*)"\]\s*$/gm;
     let match;
     while ((match = headerRegex.exec(entry)) !== null) {
-      headers[match[1]] = match[2].replace(/\\"/g, '"');
+      headers[match[1].toLowerCase()] = match[2].replace(/\\"/g, '"');
     }
 
     let startFen;
     try {
-      startFen = headers.FEN ? new Chess(headers.FEN).fen() : new Chess().fen();
+      startFen = headers.fen
+        ? new Chess(normalizeFenFieldCount(headers.fen)).fen()
+        : new Chess().fen();
     } catch {
       invalid += 1;
       continue;
     }
 
     let movetext = entry
-      .replace(/\[[^\]]*\]/g, ' ')
+      .replace(/^\[[A-Za-z0-9_]+\s+"(?:\\.|[^"\\])*"\]\s*$/gm, ' ')
       .replace(/\{[^}]*\}/g, ' ')
       .replace(/;[^\r\n]*/g, ' ');
 
@@ -598,6 +652,12 @@ function parsePgnPuzzles(rawText, setupFirstMove) {
       prev = movetext;
       movetext = movetext.replace(/\([^()]*\)/g, ' ');
     } while (movetext !== prev);
+
+    // Separate glued move numbers (e.g. "17...Kd7" or "1.e4"), NAGs, and trailing results
+    movetext = movetext
+      .replace(/(\d+\.+)(?=[^\s.\d])/g, '$1 ')
+      .replace(/([^\s])(\$\d+)/g, '$1 $2')
+      .replace(/([a-h1-8KQRNBO+#!?])(1-0|0-1|1\/2-1\/2|\*)(?=\s|$)/g, '$1 $2');
 
     const tokens = movetext.trim().split(/\s+/).filter(Boolean);
     const chess = new Chess(startFen);
@@ -615,13 +675,16 @@ function parsePgnPuzzles(rawText, setupFirstMove) {
         continue;
       }
 
-      let sanTok = tok;
+      let sanTok = tok.replace(/[–−]/g, '-');
       let trailingGlyph = null;
-      const glyphMatch = tok.match(/^(.+?)([!?]{1,2})$/);
+      const glyphMatch = sanTok.match(/^(.+?)([!?]{1,2})$/);
       if (glyphMatch) {
         sanTok = glyphMatch[1];
         trailingGlyph = glyphMatch[2];
       }
+
+      if (/^0-0-0([+#]?)$/.test(sanTok)) sanTok = `O-O-O${sanTok.slice(5)}`;
+      else if (/^0-0([+#]?)$/.test(sanTok)) sanTok = `O-O${sanTok.slice(3)}`;
 
       if (setupFirstMove && sanMoves.length === 1) {
         playerColor = chess.turn() === 'w' ? 'white' : 'black';
@@ -647,20 +710,21 @@ function parsePgnPuzzles(rawText, setupFirstMove) {
       continue;
     }
 
-    let externalId = headers.PuzzleId || headers.LichessId || null;
-    if (!externalId && headers.Site) {
-      const siteMatch = headers.Site.match(/lichess\.org\/training\/([A-Za-z0-9]+)/i);
+    let externalId = headers.puzzleid || headers.lichessid || null;
+    if (!externalId && headers.site) {
+      const siteMatch = headers.site.match(/lichess\.org\/training\/([A-Za-z0-9]+)/i);
       if (siteMatch) externalId = siteMatch[1];
     }
 
-    const eventName = headers.Event && headers.Event !== '?' ? headers.Event : null;
+    const eventName = headers.event && headers.event !== '?' ? headers.event : null;
     const vsName =
-      headers.White && headers.Black && headers.White !== '?' && headers.Black !== '?'
-        ? `${headers.White} vs ${headers.Black}`
+      headers.white && headers.black && headers.white !== '?' && headers.black !== '?'
+        ? `${headers.white} vs ${headers.black}`
         : null;
-    const name = eventName || vsName || (externalId ? `Puzzle ${externalId}` : `Puzzle #${puzzles.length + 1}`);
+    const name =
+      eventName || vsName || (externalId ? `Puzzle ${externalId}` : `Puzzle #${puzzles.length + 1}`);
 
-    const ratingRaw = Number(headers.Rating || headers.PuzzleRating);
+    const ratingRaw = Number(headers.rating || headers.puzzlerating);
     const nags = Array.from({ length: sanMoves.length }, (_, idx) =>
       (nagsByPly[idx] || []).map((n) => n.code)
     );
@@ -674,7 +738,7 @@ function parsePgnPuzzles(rawText, setupFirstMove) {
       playerColor,
       setupFirstMove: Boolean(setupFirstMove),
       rating: Number.isFinite(ratingRaw) && ratingRaw > 0 ? Math.round(ratingRaw) : null,
-      themes: headers.Themes || '',
+      themes: headers.themes || '',
     });
   }
 
@@ -682,10 +746,11 @@ function parsePgnPuzzles(rawText, setupFirstMove) {
 }
 
 function parseUploadedPuzzles(rawText, fileName, setupFirstMove) {
-  if (looksLikeCsvPuzzles(rawText, fileName)) {
-    return parseCsvPuzzles(rawText, setupFirstMove);
-  }
-  return parsePgnPuzzles(rawText, setupFirstMove);
+  const isCsv = looksLikeCsvPuzzles(rawText, fileName);
+  const result = isCsv
+    ? parseCsvPuzzles(rawText, setupFirstMove)
+    : parsePgnPuzzles(rawText, setupFirstMove);
+  return { ...result, format: isCsv ? 'CSV' : 'PGN' };
 }
 
 /* ============================================================================
@@ -922,7 +987,7 @@ document.addEventListener('visibilitychange', () => {
 });
 
 /* ============================================================================
-   1. REALISTIC WOODEN CHESS SOUND SYNTHESIZER (WEB AUDIO API)
+1. REALISTIC WOODEN CHESS SOUND SYNTHESIZER (WEB AUDIO API)
    ============================================================================ */
 const AudioContextClass = window.AudioContext || window.webkitAudioContext;
 const audioCtx = new AudioContextClass();
@@ -1050,7 +1115,7 @@ function determineMoveSound(moveObj) {
 }
 
 /* ============================================================================
-   2. BOARD RESIZING (CHESS.COM STYLE CORNER DRAG)
+2. BOARD RESIZING (CHESS.COM STYLE CORNER DRAG)
    ============================================================================ */
 function clampBoardSize(sizePx) {
   const viewportMax = Math.max(MIN_BOARD_SIZE, window.innerWidth - 84);
@@ -1098,7 +1163,7 @@ window.addEventListener('resize', () => {
 });
 
 /* ============================================================================
-   3. API & DATA SYNC
+3. API & DATA SYNC
    ============================================================================ */
 async function api(url, options = {}) {
   const res = await fetch(url, {
@@ -1116,30 +1181,34 @@ async function api(url, options = {}) {
 }
 
 async function refreshData(reloadQueue = false) {
-  const [stats, courses, lines] = await Promise.all([
-    api('/api/stats'),
-    api('/api/courses'),
-    api('/api/lines'),
-  ]);
+  try {
+    const [stats, courses, lines] = await Promise.all([
+      api('/api/stats'),
+      api('/api/courses'),
+      api('/api/lines'),
+    ]);
 
-  state.courses = courses;
-  state.allLines = lines.map(normalizeLine);
+    state.courses = courses;
+    state.allLines = lines.map(normalizeLine);
 
-  document.getElementById('statDueLines').textContent = stats.dueLines;
-  document.getElementById('statPassRate').textContent = `${stats.passRate}%`;
-  document.getElementById('statAvgMoves').textContent = stats.avgMovesRemembered.toFixed(1);
-  document.getElementById('statTotals').textContent = `${stats.totalLines} / ${stats.totalCourses}`;
+    document.getElementById('statDueLines').textContent = stats.dueLines;
+    document.getElementById('statPassRate').textContent = `${stats.passRate}%`;
+    document.getElementById('statAvgMoves').textContent = stats.avgMovesRemembered.toFixed(1);
+    document.getElementById('statTotals').textContent = `${stats.totalLines} / ${stats.totalCourses}`;
 
-  document.getElementById('navDueBadge').textContent = stats.dueLines;
-  document.getElementById('navCoursesBadge').textContent = stats.totalCourses;
-  document.getElementById('navLinesBadge').textContent = stats.totalLines;
+    document.getElementById('navDueBadge').textContent = stats.dueLines;
+    document.getElementById('navCoursesBadge').textContent = stats.totalCourses;
+    document.getElementById('navLinesBadge').textContent = stats.totalLines;
 
-  renderCourses();
-  renderLinesTable();
-  populateCourseFilter();
+    renderCourses();
+    renderLinesTable();
+    populateCourseFilter();
 
-  if (reloadQueue && state.trainerMode === 'opening') {
-    buildQueueAndStart();
+    if (reloadQueue && state.trainerMode === 'opening') {
+      buildQueueAndStart();
+    }
+  } catch (err) {
+    console.error('Failed to refresh opening data:', err);
   }
 
   await refreshPuzzles();
@@ -1168,7 +1237,7 @@ async function refreshPuzzles() {
 }
 
 /* ============================================================================
-   4. PUZZLE STATS, QUEUE & FLOW (STRICTLY ONE-SHOT)
+4. PUZZLE STATS, QUEUE & FLOW (STRICTLY ONE-SHOT)
    ============================================================================ */
 function computePuzzleStats(puzzles) {
   const total = puzzles.length;
@@ -1523,7 +1592,7 @@ async function deletePuzzleById(puzzle, fromTrainer = false) {
 }
 
 /* ============================================================================
-   5. CONVERGING LINES, TRANSPOSITIONS & VISUAL CHOICE ARROWS (OPENINGS ONLY)
+5. CONVERGING LINES, TRANSPOSITIONS & VISUAL CHOICE ARROWS (OPENINGS ONLY)
    ============================================================================ */
 function normalizeFen(fen) {
   return String(fen).split(' ').slice(0, 4).join(' ');
@@ -1729,7 +1798,7 @@ function updatePanelLineHeader() {
 }
 
 /* ============================================================================
-   6. OPENING TRAINER QUEUE & TURN PROGRESSION
+6. OPENING TRAINER QUEUE & TURN PROGRESSION
    ============================================================================ */
 function buildQueueAndStart() {
   if (state.opponentTimer) {
@@ -1910,8 +1979,7 @@ function executeOpponentMoveForCurrentItem(switchedLine = false) {
   } else if (choices.length > 1) {
     setStatus(`Your turn — ${choices.length} choices available (highlighted in green)`, 'neutral');
   } else if (switchedLine) {
-    const statNote =
-      item.attempts > 0 ? `${item.passRate}% pass rate` : 'unpracticed';
+    const statNote = item.attempts > 0 ? `${item.passRate}% pass rate` : 'unpracticed';
     setStatus(`Your turn — opponent played ${moveLabel} (needs work: ${statNote})`, 'neutral');
   } else {
     setStatus('Your turn — play the repertoire move', 'neutral');
@@ -1956,7 +2024,7 @@ function maybeAutoPlayOpponent() {
 }
 
 /* ============================================================================
-   7. MOVE VALIDATION & EXECUTION
+7. MOVE VALIDATION & EXECUTION
    ============================================================================ */
 function attemptPlayerMove(from, to) {
   const movingPiece = state.chess.get(from);
@@ -2153,7 +2221,7 @@ async function completeCurrentLine() {
 }
 
 /* ============================================================================
-   8. COORDINATE HELPERS, DRAG-AND-DROP, AND CHESS.COM ARROWS / HIGHLIGHTS
+8. COORDINATE HELPERS, DRAG-AND-DROP, AND CHESS.COM ARROWS / HIGHLIGHTS
    ============================================================================ */
 function getSquareFromPoint(clientX, clientY) {
   const boardEl = document.getElementById('chessboard');
@@ -2388,7 +2456,7 @@ function hideDragGhost() {
 }
 
 /* ============================================================================
-   9. BOARD & UI RENDERING
+9. BOARD & UI RENDERING
    ============================================================================ */
 function renderBoard() {
   const boardEl = document.getElementById('chessboard');
@@ -2545,7 +2613,7 @@ function setStatus(text, tone) {
 }
 
 /* ============================================================================
-   10. COURSES & ALL LINES VIEWS (WITH RENAME & DELETE)
+10. COURSES & ALL LINES VIEWS (WITH RENAME & DELETE)
    ============================================================================ */
 async function renameCourse(course) {
   const nextName = prompt('Rename opening / course:', course.name);
@@ -2795,7 +2863,7 @@ function escapeHtml(str) {
 }
 
 /* ============================================================================
-   11. POINTER INTERACTIONS (DRAG PIECES, CLICK MOVE, RIGHT-CLICK ARROWS, RESIZE)
+11. POINTER INTERACTIONS (DRAG PIECES, CLICK MOVE, RIGHT-CLICK ARROWS, RESIZE)
    ============================================================================ */
 const boardContainer = document.getElementById('boardContainer');
 const resizeHandle = document.getElementById('boardResizeHandle');
@@ -2988,7 +3056,7 @@ window.addEventListener('pointerup', (e) => {
 });
 
 /* ============================================================================
-   12. NAVIGATION, PUZZLE CONTROLS & UPLOAD MODALS
+12. NAVIGATION, PUZZLE CONTROLS & UPLOAD MODALS
    ============================================================================ */
 document.querySelectorAll('.nav-tab').forEach((btn) => {
   btn.addEventListener('click', () => {
@@ -3118,13 +3186,20 @@ document.getElementById('closeUploadModalBtn').addEventListener('click', closeMo
 document.getElementById('cancelUploadBtn').addEventListener('click', closeModal);
 
 document.getElementById('pgnFileInput').addEventListener('change', async (e) => {
-  const file = e.target.files[0];
+  const errorEl = document.getElementById('uploadError');
+  errorEl.classList.add('hidden');
+  const file = e.target.files?.[0];
   if (!file) return;
-  const text = await file.text();
-  document.getElementById('pgnTextarea').value = text;
-  const nameInput = document.getElementById('courseNameInput');
-  if (!nameInput.value.trim()) {
-    nameInput.value = file.name.replace(/\.pgn$/i, '');
+  try {
+    const text = await file.text();
+    document.getElementById('pgnTextarea').value = text;
+    const nameInput = document.getElementById('courseNameInput');
+    if (!nameInput.value.trim()) {
+      nameInput.value = file.name.replace(/\.(pgn|txt)$/i, '');
+    }
+  } catch (err) {
+    errorEl.textContent = `Could not read file (${err.message}).`;
+    errorEl.classList.remove('hidden');
   }
 });
 
@@ -3133,14 +3208,26 @@ document.getElementById('uploadForm').addEventListener('submit', async (e) => {
   const errorEl = document.getElementById('uploadError');
   const submitBtn = document.getElementById('submitUploadBtn');
   errorEl.classList.add('hidden');
+
+  const name = document.getElementById('courseNameInput').value.trim();
+  const color = document.querySelector('input[name="playerColor"]:checked')?.value || 'white';
+  const pgnText = document.getElementById('pgnTextarea').value.trim();
+
+  if (!name) {
+    errorEl.textContent = 'Please enter a course / opening name.';
+    errorEl.classList.remove('hidden');
+    return;
+  }
+  if (!pgnText) {
+    errorEl.textContent = 'Please choose a PGN file or paste PGN text.';
+    errorEl.classList.remove('hidden');
+    return;
+  }
+
   submitBtn.disabled = true;
   submitBtn.textContent = 'Importing...';
 
   try {
-    const name = document.getElementById('courseNameInput').value;
-    const color = document.querySelector('input[name="playerColor"]:checked').value;
-    const pgnText = document.getElementById('pgnTextarea').value;
-
     await api('/api/courses', {
       method: 'POST',
       body: JSON.stringify({ name, color, pgnText }),
@@ -3165,6 +3252,18 @@ document.getElementById('uploadForm').addEventListener('submit', async (e) => {
 // Puzzle Upload Modal
 const puzzleUploadModal = document.getElementById('puzzleUploadModal');
 let selectedPuzzleFileName = '';
+let loadedPuzzleFileText = null;
+
+const setPuzzleFileInfo = (text = '') => {
+  const infoEl = document.getElementById('puzzleFileInfo');
+  if (!text) {
+    infoEl.textContent = '';
+    infoEl.classList.add('hidden');
+  } else {
+    infoEl.textContent = text;
+    infoEl.classList.remove('hidden');
+  }
+};
 
 const openPuzzleModal = () => {
   document.getElementById('puzzleUploadError').classList.add('hidden');
@@ -3179,24 +3278,71 @@ document.getElementById('closePuzzleUploadModalBtn').addEventListener('click', c
 document.getElementById('cancelPuzzleUploadBtn').addEventListener('click', closePuzzleModal);
 
 document.getElementById('puzzleFileInput').addEventListener('change', async (e) => {
-  const file = e.target.files[0];
-  if (!file) return;
-  selectedPuzzleFileName = file.name;
-  const text = await file.text();
-  document.getElementById('puzzleTextarea').value = text;
+  const errorEl = document.getElementById('puzzleUploadError');
+  const summaryEl = document.getElementById('puzzleUploadSummary');
+  errorEl.classList.add('hidden');
+  summaryEl.classList.add('hidden');
+  setPuzzleFileInfo('');
+  loadedPuzzleFileText = null;
 
-  const nameInput = document.getElementById('puzzlePackNameInput');
-  if (!nameInput.value.trim()) {
-    nameInput.value = file.name.replace(/\.(pgn|csv|txt)$/i, '');
+  const file = e.target.files?.[0];
+  if (!file) {
+    selectedPuzzleFileName = '';
+    return;
   }
 
-  if (looksLikeCsvPuzzles(text, file.name)) {
-    document.getElementById('puzzleSetupFirstMoveCheckbox').checked = true;
+  if (file.size > MAX_PUZZLE_FILE_BYTES) {
+    selectedPuzzleFileName = '';
+    e.target.value = '';
+    errorEl.textContent = `File is ${(file.size / 1024 / 1024).toFixed(1)} MB (limit is 25 MB). Split out a smaller slice (e.g., 1,000–5,000 puzzles) before uploading.`;
+    errorEl.classList.remove('hidden');
+    return;
+  }
+
+  try {
+    selectedPuzzleFileName = file.name;
+    const text = await file.text();
+    const textarea = document.getElementById('puzzleTextarea');
+    const sizeLabel =
+      file.size >= 1024 * 1024
+        ? `${(file.size / 1024 / 1024).toFixed(2)} MB`
+        : `${Math.max(1, Math.round(file.size / 1024))} KB`;
+
+    if (text.length > TEXTAREA_PREVIEW_LIMIT) {
+      loadedPuzzleFileText = text;
+      const previewLines = text.replace(/\r\n?/g, '\n').split('\n').slice(0, 60).join('\n');
+      textarea.value = previewLines;
+      setPuzzleFileInfo(`Loaded ${file.name} (${sizeLabel}) — full file held in memory for import (textarea shows preview only).`);
+    } else {
+      textarea.value = text;
+      setPuzzleFileInfo(`Loaded ${file.name} (${sizeLabel}).`);
+    }
+
+    const nameInput = document.getElementById('puzzlePackNameInput');
+    if (!nameInput.value.trim()) {
+      nameInput.value = file.name.replace(/\.(pgn|csv|txt)$/i, '');
+    }
+
+    if (looksLikeCsvPuzzles(text, file.name)) {
+      document.getElementById('puzzleSetupFirstMoveCheckbox').checked = true;
+    }
+  } catch (err) {
+    selectedPuzzleFileName = '';
+    loadedPuzzleFileText = null;
+    errorEl.textContent = `Could not read file (${err.message}).`;
+    errorEl.classList.remove('hidden');
   }
 });
 
 document.getElementById('puzzleTextarea').addEventListener('input', (e) => {
-  if (looksLikeCsvPuzzles(e.target.value, selectedPuzzleFileName)) {
+  if (loadedPuzzleFileText !== null) {
+    loadedPuzzleFileText = null;
+    setPuzzleFileInfo('');
+  }
+  const val = e.target.value.trimStart();
+  if (!val || val.startsWith('[')) {
+    selectedPuzzleFileName = '';
+  } else if (looksLikeCsvPuzzles(val, selectedPuzzleFileName)) {
     document.getElementById('puzzleSetupFirstMoveCheckbox').checked = true;
   }
 });
@@ -3209,18 +3355,38 @@ document.getElementById('puzzleUploadForm').addEventListener('submit', async (e)
 
   errorEl.classList.add('hidden');
   summaryEl.classList.add('hidden');
+
+  const packName = document.getElementById('puzzlePackNameInput').value.trim();
+  const rawText =
+    loadedPuzzleFileText !== null
+      ? loadedPuzzleFileText
+      : document.getElementById('puzzleTextarea').value;
+  const setupFirstMove = document.getElementById('puzzleSetupFirstMoveCheckbox').checked;
+
+  if (!packName) {
+    errorEl.textContent = 'Please enter a Puzzle Pack Name.';
+    errorEl.classList.remove('hidden');
+    return;
+  }
+  if (!rawText.trim()) {
+    errorEl.textContent = 'Please choose a .pgn / .csv file or paste puzzle text.';
+    errorEl.classList.remove('hidden');
+    return;
+  }
+
   submitBtn.disabled = true;
   submitBtn.textContent = 'Parsing...';
 
   try {
-    const packName = document.getElementById('puzzlePackNameInput').value.trim();
-    const rawText = document.getElementById('puzzleTextarea').value;
-    const setupFirstMove = document.getElementById('puzzleSetupFirstMoveCheckbox').checked;
-
-    const { puzzles, invalid } = parseUploadedPuzzles(rawText, selectedPuzzleFileName, setupFirstMove);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const { puzzles, invalid, format } = parseUploadedPuzzles(
+      rawText,
+      selectedPuzzleFileName,
+      setupFirstMove
+    );
     if (puzzles.length === 0) {
       throw new Error(
-        `No valid puzzles found (${invalid} invalid). Verify your PGN/CSV format and the opponent setup move option.`
+        `No valid ${format} puzzles found (${invalid} invalid). Verify your format and the opponent setup move checkbox.`
       );
     }
 
@@ -3242,6 +3408,8 @@ document.getElementById('puzzleUploadForm').addEventListener('submit', async (e)
 
     document.getElementById('puzzleUploadForm').reset();
     selectedPuzzleFileName = '';
+    loadedPuzzleFileText = null;
+    setPuzzleFileInfo('');
     await refreshPuzzles();
 
     summaryEl.textContent = `Imported ${insertedTotal} new puzzle${insertedTotal === 1 ? '' : 's'} (${duplicatesTotal} duplicate${duplicatesTotal === 1 ? '' : 's'} skipped, ${invalid} invalid).`;
