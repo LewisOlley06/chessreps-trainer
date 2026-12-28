@@ -1,4 +1,5 @@
 :root {
+  color-scheme: dark;
   --bg-main: #0b1120;
   --bg-surface: #111827;
   --bg-card: #1e293b;
@@ -169,6 +170,11 @@ body {
   background: var(--indigo-hover);
 }
 
+.btn-primary:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
 .btn-secondary {
   background: var(--bg-card);
   color: var(--text-main);
@@ -213,7 +219,7 @@ body {
 /* Stats Strip */
 .stats-strip {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
   gap: 14px;
   margin-bottom: 22px;
 }
@@ -236,6 +242,12 @@ body {
 .stat-value {
   font-size: 1.55rem;
   font-weight: 700;
+}
+
+.stat-sub {
+  margin-top: 4px;
+  font-size: 0.78rem;
+  color: var(--text-muted);
 }
 
 .accent-emerald {
@@ -724,7 +736,8 @@ body {
   color: #fca5a5;
 }
 
-.status-banner.branch {
+.status-banner.branch,
+.status-banner.warning {
   background: var(--amber-dim);
   border-color: var(--amber);
   color: #fde68a;
@@ -851,6 +864,11 @@ body {
   color: var(--text-muted);
 }
 
+.move-pill.revealed-move {
+  opacity: 0.78;
+  border: 1px dashed var(--border);
+}
+
 .panel-controls {
   display: flex;
   gap: 8px;
@@ -951,6 +969,11 @@ body {
   margin-top: auto;
 }
 
+.course-card-actions button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
 /* All Lines Table */
 .filters-bar {
   display: flex;
@@ -973,6 +996,35 @@ body {
 .input-text.full,
 .input-textarea {
   width: 100%;
+}
+
+.file-input {
+  width: 100%;
+  color: var(--text-main);
+  font-size: 0.86rem;
+  cursor: pointer;
+  pointer-events: auto;
+}
+
+.file-input::file-selector-button {
+  background: var(--bg-card);
+  color: var(--text-main);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 7px 12px;
+  margin-right: 10px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.file-input::file-selector-button:hover {
+  background: var(--bg-card-hover);
+}
+
+.file-info {
+  margin-top: 6px;
+  font-size: 0.8rem;
+  color: #6ee7b7;
 }
 
 .table-card {
@@ -1038,16 +1090,20 @@ body {
   display: grid;
   place-items: center;
   padding: 16px;
-  z-index: 50;
+  z-index: 60;
+  overflow-y: auto;
 }
 
 .modal-card {
   width: 100%;
   max-width: 540px;
+  max-height: calc(100vh - 32px);
+  overflow-y: auto;
   background: var(--bg-surface);
   border: 1px solid var(--border);
   border-radius: 16px;
   padding: 22px;
+  pointer-events: auto;
 }
 
 .modal-header {
@@ -1067,6 +1123,23 @@ body {
   font-weight: 600;
   margin-bottom: 6px;
   color: var(--text-muted);
+}
+
+.form-group label.checkbox-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  font-size: 0.9rem;
+  color: #cbd5e1;
+  margin-bottom: 0;
+}
+
+.checkbox-row input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--indigo);
+  flex-shrink: 0;
 }
 
 .color-selector {
@@ -1104,39 +1177,24 @@ body {
   margin-bottom: 12px;
 }
 
+.success-banner {
+  margin-top: 10px;
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: rgba(16, 185, 129, 0.14);
+  border: 1px solid rgba(16, 185, 129, 0.45);
+  color: #6ee7b7;
+  font-size: 0.9rem;
+}
+
 .modal-footer {
   display: flex;
   justify-content: flex-end;
   gap: 10px;
 }
 
-@media (max-width: 960px) {
-  .stats-strip {
-    grid-template-columns: repeat(2, 1fr);
-  }
-  .trainer-grid {
-    grid-template-columns: 1fr;
-  }
-  .board-stage {
-    justify-content: center;
-  }
-}
-
-
-
-/* ============================================================================
-   RESPONSIVE 6-CARD STATS STRIP & PUZZLES UI
-   ============================================================================ */
-.stats-strip {
-  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
-}
-
-.stat-sub {
-  margin-top: 4px;
-  font-size: 0.78rem;
-  color: #94a3b8;
-}
-
+/* Puzzles Layout */
 .puzzle-stats-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
@@ -1152,36 +1210,6 @@ body {
   margin: 0 0 12px;
   font-size: 1rem;
   color: #e2e8f0;
-}
-
-.checkbox-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  cursor: pointer;
-  font-size: 0.9rem;
-  color: #cbd5e1;
-}
-
-.checkbox-row input[type="checkbox"] {
-  width: 16px;
-  height: 16px;
-  accent-color: #6366f1;
-}
-
-.success-banner {
-  margin-top: 10px;
-  padding: 10px 12px;
-  border-radius: 8px;
-  background: rgba(16, 185, 129, 0.14);
-  border: 1px solid rgba(16, 185, 129, 0.45);
-  color: #6ee7b7;
-  font-size: 0.9rem;
-}
-
-.move-pill.revealed-move {
-  opacity: 0.78;
-  border-style: dashed;
 }
 
 /* Hide Stockfish eval advantage during active puzzle solving so moves aren't spoiled */
@@ -1207,7 +1235,14 @@ body {
   pointer-events: none;
 }
 
-.course-card-actions button:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
+@media (max-width: 960px) {
+  .stats-strip {
+    grid-template-columns: repeat(2, 1fr);
+  }
+  .trainer-grid {
+    grid-template-columns: 1fr;
+  }
+  .board-stage {
+    justify-content: center;
+  }
 }
